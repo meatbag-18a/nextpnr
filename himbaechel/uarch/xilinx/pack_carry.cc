@@ -209,11 +209,12 @@ void XC7Packer::pack_carries()
 
     log_info("   Grouped %d MUXCYs and %d XORCYs into %d chains.\n", muxcy_count, xorcy_count, int(root_muxcys.size()));
 
-    // N.B. LUT6 is not a valid type here, as CARRY requires dual outputs
+    // LUTs that can share a carry position with a second LUT. A LUT6 needs the whole LUT, so it can
+    // drive S only when DI does not need the 5LUT (see is_lut below).
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};
 
     pool<IdString> folded_nets;
-    int moved = 0, duplicated = 0;
+    int moved = 0, duplicated = 0, di_bypassed = 0;
 
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
@@ -274,105 +275,111 @@ void XC7Packer::pack_carries()
             // Check legality of LUTs driving CARRY4, making them legal if they aren't already
             NetInfo *c4_s = c4->getPort(ctx->idf("S[%d]", z));
             NetInfo *c4_di = c4->getPort(ctx->idf("DI[%d]", z));
-            // Keep track of the total LUT input count; cannot exceed five or the LUTs cannot be packed together
-            pool<IdString> unique_lut_inputs;
-            int s_inputs = 0;
-            // Check that S and DI are validy and unqiuely driven by LUTs
+            // DI has two sources on silicon, picked by the [A-D]CY0 mux: the O5 of this
+            // position's LUT, or the slice bypass pin [A-D]X. The bypass costs no LUT, so a DI
+            // that is not driven by a LUT able to share this position comes in on the bypass
+            // instead of through a 5LUT feed-through. The S LUT then has the whole LUT: it may
+            // be a LUT6. The bypass pin is shared with the flip-flop D bypass, the F7/F8 select
+            // and, at position A, PRECYINIT; the placer sees the claim through the carry's
+            // x_sigs (assign_cell_tags). The chain root's position A is the exception: CYINIT
+            // already holds AX there (a constant CYINIT is routed to AX as well), so DI[0] may
+            // take AX only when it is the very same net.
+            NetInfo *c4_cyinit = (i == 0) ? c4->getPort(id_CYINIT) : nullptr;
+            const bool di_bypass_ok = c4_di != nullptr && (c4_cyinit == nullptr || c4_cyinit == c4_di);
+            // The 5LUT stays empty when DI is absent or bypassed, so S may use all six inputs
+            const bool s_may_be_lut6 = c4_di == nullptr || di_bypass_ok;
+            auto lut_inputs = [&](CellInfo *lut, pool<IdString> &into) {
+                for (int j = 0; j < 6; j++) {
+                    NetInfo *ix = lut->getPort(ctx->idf("I%d", j));
+                    if (ix)
+                        into.insert(ix->name);
+                }
+            };
+            auto is_lut = [&](CellInfo *cell, bool allow_lut6) {
+                return cell != nullptr && (lut_types.count(cell->type) || (allow_lut6 && cell->type == id_LUT6));
+            };
+            // Candidate for the 6LUT: the LUT driving S. If S is its only load it is moved in
+            // (when not clustered yet). If it has other loads: on a 7-series slice the O6 of
+            // the LUT in position z drives the CARRY4 S input, the flip-flop D mux and the slice
+            // output pin at once, so the LUT can sit in the carry site and its other loads leave
+            // through O6. abc9 makes that sharing common (a counter's bit-0 inverter drives S[0]
+            // and the bit-0 flip-flop). Move it in when it is not clustered yet; if an earlier S
+            // already absorbed it, duplicate it: the copy drives only this S. Either replaces a
+            // route-through.
+            CellInfo *s_src = nullptr;
+            bool s_shared = false, s_free = false;
+            pool<IdString> s_in;
+            if (c4_s && is_lut(c4_s->driver.cell, s_may_be_lut6)) {
+                s_shared = c4_s->users.entries() != 1;
+                s_free = c4_s->driver.cell->cluster == ClusterId();
+                if (s_free || s_shared) {
+                    s_src = c4_s->driver.cell;
+                    lut_inputs(s_src, s_in);
+                }
+            }
+            // Candidate for the 5LUT: the LUT driving DI, if DI is its only load
+            CellInfo *di_src = nullptr;
+            pool<IdString> di_in;
+            if (c4_di && c4_di->users.entries() == 1 && is_lut(c4_di->driver.cell, false) &&
+                c4_di->driver.cell->cluster == ClusterId()) {
+                di_src = c4_di->driver.cell;
+                lut_inputs(di_src, di_in);
+            }
+            // The pair shares A1-A5: at most five distinct nets, a feed-through counting its net
+            const bool s_is_lut6 = s_src != nullptr && s_src->type == id_LUT6;
+            auto fits_five = [&](const pool<IdString> &a, IdString extra) {
+                pool<IdString> u = a;
+                if (extra != IdString())
+                    u.insert(extra);
+                return u.size() <= 5;
+            };
+            bool use_s = false, use_di = false;
+            if (s_src && di_src && !s_is_lut6) {
+                pool<IdString> both = s_in;
+                for (IdString ix : di_in)
+                    both.insert(ix);
+                use_di = both.size() <= 5;
+            }
+            if (s_src) {
+                if (use_di || c4_di == nullptr || di_bypass_ok)
+                    use_s = true;
+                else // DI takes a feed-through in the 5LUT
+                    use_s = !s_is_lut6 && fits_five(s_in, c4_di->name);
+            } else if (di_src) {
+                // S takes a feed-through in the 6LUT
+                use_di = fits_five(di_in, c4_s ? c4_s->name : IdString());
+            }
+            const bool di_bypass = c4_di != nullptr && !use_di && di_bypass_ok;
             CellInfo *s_lut = nullptr, *di_lut = nullptr;
-            // A LUT that drives S and other loads is moved into the carry site when it
-            // is free, or duplicated there when it is already clustered (see below)
-            CellInfo *s_dup_source = nullptr;
-            pool<IdString> s_dup_inputs;
-            if (c4_s) {
-                const bool s_driven_by_lut = c4_s->driver.cell != nullptr && lut_types.count(c4_s->driver.cell->type);
-                const bool s_is_only_load = c4_s->users.entries() == 1;
-                if (s_driven_by_lut && s_is_only_load) {
-                    s_lut = c4_s->driver.cell;
-                    for (int j = 0; j < 5; j++) {
-                        NetInfo *ix = s_lut->getPort(ctx->idf("I%d", j));
-                        if (ix) {
-                            unique_lut_inputs.insert(ix->name);
-                            s_inputs++;
-                        }
-                    }
-                } else if (s_driven_by_lut) {
-                    s_dup_source = c4_s->driver.cell;
-                    for (int j = 0; j < 5; j++) {
-                        NetInfo *ix = s_dup_source->getPort(ctx->idf("I%d", j));
-                        if (ix)
-                            s_dup_inputs.insert(ix->name);
-                    }
-                }
-            }
-            if (c4_di) {
-                if (c4_di->users.entries() == 1 && c4_di->driver.cell != nullptr &&
-                    lut_types.count(c4_di->driver.cell->type)) {
-                    di_lut = c4_di->driver.cell;
-                    for (int j = 0; j < 5; j++) {
-                        NetInfo *ix = di_lut->getPort(ctx->idf("I%d", j));
-                        if (ix) {
-                            unique_lut_inputs.insert(ix->name);
-                        }
-                    }
-                }
-            }
-            if (s_dup_source) {
-                // On a 7-series slice the O6 of the LUT in position z drives the CARRY4 S
-                // input, the flip-flop D mux (AFFMUX) and the slice output pin at once.
-                // The single-load check above is a packer simplification, not a silicon
-                // limit: the LUT can sit in the carry site and its other loads leave
-                // through O6. abc9, always on in synth_xilinx since yosys 0.69, makes
-                // that sharing common: a counter's bit-0 inverter drives S[0] and the
-                // bit-0 flip-flop. Move the LUT in when it is not clustered yet. If an
-                // earlier S already absorbed it, duplicate instead: the copy drives only
-                // this S and the original keeps its other loads. Either replaces the
-                // route-through, and only when the inputs fit beside the DI LUT or its
-                // feed-through, inside the same 5-input budget.
-                pool<IdString> shared_inputs = unique_lut_inputs;
-                for (IdString ix : s_dup_inputs)
-                    shared_inputs.insert(ix);
-                const int shared_input_count = int(shared_inputs.size()) + (di_lut ? 0 : 1);
-                const bool duplicate_fits = shared_input_count <= 5;
-                const bool source_is_free = s_dup_source->cluster == ClusterId();
-                if (duplicate_fits && source_is_free) {
-                    s_lut = s_dup_source;
-                    s_inputs = int(s_dup_inputs.size());
-                    unique_lut_inputs = shared_inputs;
+            if (use_s && s_free) {
+                s_lut = s_src;
+                if (s_shared)
                     ++moved;
-                } else if (duplicate_fits) {
-                    CellInfo *dup = ctx->createCell(ctx->idf("%s$S_DUP%d", s_dup_source->name.c_str(ctx), ++autoidx),
-                                                    s_dup_source->type);
-                    NetInfo *dup_out = ctx->createNet(ctx->idf("%s$S_DUP%d", c4_s->name.c_str(ctx), ++autoidx));
-                    for (int j = 0; j < 5; j++) {
-                        IdString ip = ctx->idf("I%d", j);
-                        const bool source_has_input = s_dup_source->ports.count(ip);
-                        if (!source_has_input)
-                            continue;
-                        dup->addInput(ip);
-                        dup->connectPort(ip, s_dup_source->getPort(ip));
-                    }
-                    dup->addOutput(id_O);
-                    dup->connectPort(id_O, dup_out);
-                    dup->params = s_dup_source->params;
-                    c4->disconnectPort(ctx->idf("S[%d]", z));
-                    c4->connectPort(ctx->idf("S[%d]", z), dup_out);
-                    s_lut = dup;
-                    s_inputs = int(s_dup_inputs.size());
-                    unique_lut_inputs = shared_inputs;
-                    ++duplicated;
+            } else if (use_s) {
+                // shared and already clustered: duplicate
+                CellInfo *dup = ctx->createCell(ctx->idf("%s$S_DUP%d", s_src->name.c_str(ctx), ++autoidx),
+                                                s_src->type);
+                NetInfo *dup_out = ctx->createNet(ctx->idf("%s$S_DUP%d", c4_s->name.c_str(ctx), ++autoidx));
+                for (int j = 0; j < 6; j++) {
+                    IdString ip = ctx->idf("I%d", j);
+                    const bool source_has_input = s_src->ports.count(ip);
+                    if (!source_has_input)
+                        continue;
+                    dup->addInput(ip);
+                    dup->connectPort(ip, s_src->getPort(ip));
                 }
+                dup->addOutput(id_O);
+                dup->connectPort(id_O, dup_out);
+                dup->params = s_src->params;
+                c4->disconnectPort(ctx->idf("S[%d]", z));
+                c4->connectPort(ctx->idf("S[%d]", z), dup_out);
+                s_lut = dup;
+                ++duplicated;
             }
-            int lut_inp_count = int(unique_lut_inputs.size());
-            if (!s_lut)
-                ++lut_inp_count; // for feedthrough
-            if (!di_lut)
-                ++lut_inp_count; // for feedthrough
-            if (lut_inp_count > 5) {
-                // Must use feedthrough for at least one LUT
-                di_lut = nullptr;
-                if (s_inputs > 4)
-                    s_lut = nullptr;
-            }
+            if (use_di)
+                di_lut = di_src;
+            if (di_bypass)
+                ++di_bypassed;
             // If LUTs are nullptr, that means we need a feedthrough lut
             if (!s_lut && c4_s) {
                 PortRef pr;
@@ -381,7 +388,7 @@ void XC7Packer::pack_carries()
                 auto s_feed = feed_through_lut(c4_s, {pr});
                 s_lut = s_feed;
             }
-            if (!di_lut && c4_di) {
+            if (!di_lut && c4_di && !di_bypass) {
                 PortRef pr;
                 pr.cell = c4;
                 pr.port = ctx->idf("DI[%d]", z);
@@ -412,6 +419,8 @@ void XC7Packer::pack_carries()
         log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
+    if (di_bypassed > 0)
+        log_info("   Fed %d carry DI inputs from the slice bypass pins.\n", di_bypassed);
 
     for (auto net : folded_nets)
         ctx->nets.erase(net);

@@ -2103,6 +2103,27 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
+            // A DI that pack_carries did not give a LUT in its own position's 5LUT comes in
+            // on the bypass pin [A-D]X (the [A-D]CY0 mux), which the flip-flop D bypass and
+            // the F7/F8 selects share. Claim it, so the placer keeps those off it. The packer
+            // only bypasses DI[0] of a chain root when it is the CYINIT net itself.
+            for (int i = 0; i < 4; i++) {
+                NetInfo *di = ci->getPort(ctx->idf("DI%d", i));
+                if (di == nullptr)
+                    continue;
+                const CellInfo *drv = di->driver.cell;
+                const bool from_own_5lut = drv != nullptr && drv->type == id_SLICE_LUTX &&
+                                           ci->cluster != ClusterId() && drv->cluster == ci->cluster &&
+                                           drv->constr_x == ci->constr_x && drv->constr_y == ci->constr_y &&
+                                           drv->constr_abs_z && drv->constr_z == ((i << 4) | BEL_5LUT);
+                if (from_own_5lut)
+                    continue;
+                if (ct.carry.x_sigs[i] == nullptr)
+                    ct.carry.x_sigs[i] = di;
+                else if (ct.carry.x_sigs[i] != di)
+                    log_error("CARRY4 '%s': DI%d net '%s' needs the bypass pin that CYINIT net '%s' holds\n",
+                              ctx->nameOf(ci), i, ctx->nameOf(di), ctx->nameOf(ct.carry.x_sigs[i]));
+            }
         } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
             bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
                               int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||
