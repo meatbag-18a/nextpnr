@@ -215,6 +215,17 @@ void XC7Packer::pack_carries()
 
     pool<IdString> folded_nets;
     int moved = 0, duplicated = 0, di_bypassed = 0;
+    // -o carry-di-bypass=always (default): every DI that may take the slice bypass pin does.
+    // =fit: a DI takes it only when the 5LUT cannot hold it beside S (a LUT6 on S, or more than
+    // five inputs together). That keeps the site gain and the LUT6 S LUTs, but routes a DI that
+    // the S LUT also reads, or a constant, through the 5LUT: no second slice pin, and AX-DX stay
+    // free for the flip-flops' D bypass.
+    const std::string di_bypass_opt = ctx->args.options.count("carry-di-bypass")
+                                              ? ctx->args.options.at("carry-di-bypass").as<std::string>()
+                                              : "always";
+    if (di_bypass_opt != "fit" && di_bypass_opt != "always")
+        log_error("-o carry-di-bypass=%s: expected fit or always\n", di_bypass_opt.c_str());
+    const bool di_bypass_always = di_bypass_opt == "always";
 
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
@@ -349,7 +360,22 @@ void XC7Packer::pack_carries()
                 // S takes a feed-through in the 6LUT
                 use_di = fits_five(di_in, c4_s ? c4_s->name : IdString());
             }
-            const bool di_bypass = c4_di != nullptr && !use_di && di_bypass_ok;
+            bool di_bypass = c4_di != nullptr && !use_di && di_bypass_ok;
+            if (di_bypass && !di_bypass_always) {
+                // The bypass is taken only where the 5LUT cannot hold DI: beside a LUT6 on S, or
+                // when S and DI need more than five inputs together. Elsewhere the 5LUT
+                // feed-through is cheaper to route: a DI that is also an input of the S LUT (an
+                // adder's operand) shares that LUT pin instead of needing a second pin, AX, into
+                // the slice; and AX stays free for a flip-flop whose D comes from outside the slice.
+                pool<IdString> s_side;
+                if (use_s)
+                    s_side = s_in;
+                else if (c4_s)
+                    s_side.insert(c4_s->name); // S feed-through
+                const bool s_side_is_lut6 = use_s && s_is_lut6;
+                if (!s_side_is_lut6 && fits_five(s_side, c4_di->name))
+                    di_bypass = false;
+            }
             CellInfo *s_lut = nullptr, *di_lut = nullptr;
             if (use_s && s_free) {
                 s_lut = s_src;

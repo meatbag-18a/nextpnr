@@ -138,6 +138,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
                            "that shortens their nets most (off by default)");
+    specific.add_options()("carry-di-bypass", po::value<std::string>(),
+                           "always (default): a CARRY4 DI comes in on the slice bypass pin [A-D]X whenever the pin "
+                           "may take it; fit: only when the 5LUT cannot hold it beside the S LUT");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
