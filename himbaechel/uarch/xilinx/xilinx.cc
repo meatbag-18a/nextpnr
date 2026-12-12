@@ -147,6 +147,10 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
+    specific.add_options()("lut-density", po::value<std::string>(),
+                           "F (0.3 to 1): the analytic placer spreads LUTs to at most this fraction of the LUT positions "
+                           "of every tile, e.g. 0.72. Without it --placer-heap-beta counts the 6LUT and the 5LUT bel of "
+                           "a position, so 0.5 lets an area fill completely (the default, unchanged)");
     specific.add_options()("region", po::value<std::vector<std::string>>(),
                            "<prefix>:x0,y0,x1,y1 (tile grid, inclusive; repeatable): place the CLB, BRAM and DSP cells "
                            "of the hierarchy <prefix> in that rectangle. Soft: other cells may be placed there and any "
@@ -1283,6 +1287,57 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
         // Place memory first, because they require entire SLICEMs
         return tags->lut.is_memory ? 100 : 1;
     };
+
+    // -o lut-density=F: a real density target for LUTs.  The spreader counts LUT cells against LUT bels, two per
+    // position, but most cells block the other bel of their position, so its beta is not a density.  The target is
+    // in positions: F * 8 per CLB tile.  The spreader needs it in cells, so it is multiplied by the cells per
+    // position of the last legal placement (before the first one: an estimate from the packed netlist).
+    if (ctx->args.options.count("lut-density")) {
+        const float density = std::stof(ctx->args.options.at("lut-density").as<std::string>());
+        if (!(density >= 0.3f && density <= 1.0f))
+            log_error("-o lut-density=%s: want a fraction of the LUT positions, 0.3 to 1\n",
+                      ctx->args.options.at("lut-density").as<std::string>().c_str());
+        cfg.get_spread_capacity = [this, density](Context *, BelBucketId bucket) -> float {
+            if (bucket != id_SLICE_LUTX)
+                return 0.0f;
+            pool<std::pair<int, int>> occupied;
+            int cells = 0, placed = 0;
+            for (auto &cell : ctx->cells) {
+                const CellInfo *ci = cell.second.get();
+                if (ci->type != id_SLICE_LUTX)
+                    continue;
+                ++cells;
+                if (ci->bel == BelId())
+                    continue;
+                ++placed;
+                occupied.insert({ci->bel.tile, ctx->getBelLocation(ci->bel).z >> 4});
+            }
+            if (cells == 0)
+                return 0.0f;
+            const bool have_a_placement = placed * 2 >= cells;
+            float per_position;
+            if (have_a_placement) {
+                per_position = float(placed) / float(occupied.size());
+            } else {
+                // between "every cell alone" and "every cell that can pair does"
+                const LutPositions n = count_lut_positions();
+                per_position = float(n.cells) / (0.5f * float(n.lower_bound + n.cells));
+            }
+            per_position = std::min(2.0f, std::max(1.0f, per_position));
+            float target = density;
+            // The design must fit under the target with a little room, or the spreader cannot end.
+            const float needed = (float(cells) / per_position) / float(std::max(1, lut_positions_offered()));
+            if (needed > 0.97f * target) {
+                target = std::min(1.0f, needed / 0.97f);
+                log_warning("lut-density: the design needs %.0f%% of the LUT positions, more than the target allows; "
+                            "spreading to %.0f%% instead of %.0f%%.\n",
+                            100.0f * needed, 100.0f * target, 100.0f * density);
+            }
+            log_info("    lut-density %.2f: %.3f LUT cells per position (%s), %.2f cells per CLB tile\n", target,
+                     per_position, have_a_placement ? "last legal placement" : "estimate", target * per_position * 8.0f);
+            return target * per_position / 2.0f; // two LUT bels per position
+        };
+    }
 
     cfg.ff_bel_bucket = id_SLICE_FFX;
     cfg.ff_control_set_groups.resize(2);

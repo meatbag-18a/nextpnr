@@ -74,6 +74,15 @@ struct PlacerHeapCfg
     // this is an optional callback to prioritise certain cells/clusters for legalisation
     std::function<float(Context *, CellInfo *)> get_cell_legalisation_weight = [](Context *, CellInfo *) { return 1; };
 
+    // Optional per-tile density target for the spreader, asked before every spreading pass: the share of a
+    // bucket's bels in a tile that may be filled.  Without the callback, or for a value <= 0, a tile is over-full
+    // only above its bel count and an over-full region grows until beta of its bels suffice -- which, where a
+    // cell can block a second bel (an xc7 LUT position is a 6LUT and a 5LUT bel), is no density target at all.
+    // With a value, a tile's capacity for that bucket is that share of its bels (rounded per tile with a fixed
+    // dither, so the mean holds), both for finding over-full tiles and for growing their regions (beta is not
+    // applied on top).
+    std::function<float(Context *, BelBucketId)> get_spread_capacity;
+
     bool disableCtrlSet;
 
     /*

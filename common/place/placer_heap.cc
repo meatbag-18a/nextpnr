@@ -1191,14 +1191,15 @@ class HeAPPlacer
         int id;
         int x0, y0, x1, y1;
         std::vector<int> cells, bels;
-        bool overused(float beta) const
+        // beta: per bucket (cfg.beta, or 1 for a bucket with its own density target)
+        bool overused(const std::vector<float> &beta) const
         {
             for (size_t t = 0; t < cells.size(); t++) {
                 if (bels.at(t) < 4) {
                     if (cells.at(t) > bels.at(t))
                         return true;
                 } else {
-                    if (cells.at(t) > beta * bels.at(t))
+                    if (cells.at(t) > beta.at(t) * bels.at(t))
                         return true;
                 }
             }
@@ -1664,6 +1665,7 @@ class HeAPPlacer
                 FastBels::FastBelsData *fast_bels;
                 p->fast_bels.getBelsForBelBucket(bucket, &fast_bels);
                 fb.push_back(fast_bels);
+                cap_share.push_back(p->cfg.get_spread_capacity ? p->cfg.get_spread_capacity(ctx, bucket) : 0.0f);
                 ++idx;
                 NPNR_ASSERT(fb.size() == idx);
             }
@@ -1762,6 +1764,8 @@ class HeAPPlacer
         std::map<IdString, ChainExtent> cell_extents;
 
         std::vector<std::vector<std::vector<std::vector<BelId>>> *> fb;
+        // cfg.get_spread_capacity per bucket (type index); <= 0: none
+        std::vector<float> cap_share;
 
         std::vector<SpreaderRegion> regions;
         pool<int> merged_regions;
@@ -1774,7 +1778,21 @@ class HeAPPlacer
         {
             if (x >= int(fb.at(type)->size()) || y >= int(fb.at(type)->at(x).size()))
                 return 0;
-            int raw = std::max(0, int(fb.at(type)->at(x).at(y).size()) - fixed_occupancy.at(x).at(y).at(type));
+            const int all = int(fb.at(type)->at(x).at(y).size());
+            const int fixed = fixed_occupancy.at(x).at(y).at(type);
+            int raw = std::max(0, all - fixed);
+            // A density target for this bucket: the tile offers that share of its bels, less the cells that are
+            // fixed here for this pass (the LUTs of a carry chain move with their CARRY4, another bucket): the
+            // target is on everything in the tile.  The fraction is rounded up in a fixed pattern of tiles (a hash
+            // of x and y), so the mean capacity is the target.
+            const float share = cap_share.at(type);
+            if (share > 0.0f && all > 0) {
+                const float want = all * share;
+                const int whole = int(std::floor(want));
+                const unsigned h = (unsigned(x) * 73856093u) ^ (unsigned(y) * 19349663u);
+                const float dither = float((h >> 3) & 0xFF) / 256.0f;
+                raw = std::max(0, std::min(all, whole + (dither < want - whole ? 1 : 0)) - fixed);
+            }
             // In congested tiles, tell the spreader there is LESS room than
             // there really is, so it pushes cells out.  Only above-average
             // congestion bites, and the reduction is bounded (never below half)
@@ -2114,7 +2132,10 @@ class HeAPPlacer
         void expand_regions()
         {
             std::queue<int> overu_regions;
-            float beta = p->cfg.beta;
+            std::vector<float> beta(buckets.size(), p->cfg.beta);
+            for (size_t t = 0; t < beta.size(); t++)
+                if (cap_share.at(t) > 0.0f)
+                    beta.at(t) = 1.0f;
             for (auto &r : regions) {
                 if (!merged_regions.count(r.id) && r.overused(beta))
                     overu_regions.push(r.id);
@@ -2157,6 +2178,10 @@ class HeAPPlacer
                     }
                     if (!changed) {
                         for (auto bucket : buckets) {
+                            // A density target is not a limit: where even the whole device is short of it (cells
+                            // fixed for this pass can use up a tile's share), spread as evenly as the cuts manage.
+                            if (cap_share.at(type_index.at(bucket)) > 0.0f)
+                                continue;
                             if (reg.cells > reg.bels) {
                                 IdString bucket_name = ctx->getBelBucketName(bucket);
                                 log_error("Failed to expand region (%d, %d) |_> (%d, %d) of %d %ss\n", reg.x0, reg.y0,
