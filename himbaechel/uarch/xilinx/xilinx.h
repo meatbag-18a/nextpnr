@@ -340,6 +340,7 @@ struct XilinxImpl : HimbaechelAPI
     int dm_window = 24;
     int dm_max_explore = 4000000;
     bool dm_valid = false;
+    bool dm_attempted = false; // ensure_delay_matrix() ran (whatever the outcome)
     // Out-of-window connections are extrapolated from the measured window
     // edge at these marginal rates (ps per tile), derived from dm_delay
     // itself -- so a loaded matrix and a freshly built one price long
@@ -352,6 +353,7 @@ struct XilinxImpl : HimbaechelAPI
     }
     int measure_from(WireId src, int sx, int sy, std::vector<delay_t> &out) const;
     std::vector<std::pair<WireId, Loc>> pick_delay_sources(int count) const;
+    void ensure_delay_matrix();
     void build_delay_matrix();
     delay_t delay_matrix_lookup(int dx, int dy) const;
     void compute_edge_rates();

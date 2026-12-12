@@ -1159,6 +1159,36 @@ void XilinxImpl::close_routed_tiles()
         log_info("Pre-routed: %d more tile(s) closed to new cells, a reference route passes through them.\n", closed);
 }
 
+// The measured delay matrix (delay_matrix.cc), built once per run.  On by
+// default: the measured matrix converges the router (rocket goes from 672
+// grinding iterations to ~23) and calibrates the placer (a 60%-pessimistic
+// pre-route estimate becomes ~3%), so it is the right behaviour to get
+// without a flag.  "-o delay-matrix=off" falls back to the tuned formula;
+// "-o delay-matrix=<file>" caches the table there; "-o delay-matrix=build"
+// (or absent) builds it fresh.  If the build cannot find enough to measure
+// on a given device it leaves dm_valid false and the formula stands, so an
+// untested device degrades rather than breaks.
+//
+// Called from prePlace() and again from preRoute(): a run that reloads a
+// placed design (--no-pack --no-place) never goes through prePlace(), and
+// without the table router2's A* runs on the formula (the run 4 H.264 core
+// then starts at 98.7k overused wires instead of 72.0k).  The table depends
+// on the chipdb only, not on the design, so both entry points give the same
+// one.
+void XilinxImpl::ensure_delay_matrix()
+{
+    if (dm_attempted)
+        return;
+    dm_attempted = true;
+    const ArchArgs &dm_args = ctx->args;
+    std::string dm = dm_args.options.count("delay-matrix") ? dm_args.options["delay-matrix"].as<std::string>() : "build";
+    if (dm == "off")
+        return;
+    if (dm != "build")
+        ctx->settings[ctx->id("xilinx/delayMatrixFile")] = dm;
+    build_delay_matrix();
+}
+
 void XilinxImpl::prePlace()
 {
     // After apply_holdbufs(): its buffers are LUT cells too.
@@ -1168,22 +1198,8 @@ void XilinxImpl::prePlace()
     close_routed_tiles();
     pr_window_constrain_cells();
     // Before placement, so the measured table reaches the placer (through
-    // predictDelay and criticality) as well as the router's A* guidance.  On by
-    // default: the measured matrix converges the router (rocket goes from 672
-    // grinding iterations to ~23) and calibrates the placer (a 60%-pessimistic
-    // pre-route estimate becomes ~3%), so it is the right behaviour to get
-    // without a flag.  "-o delay-matrix=off" falls back to the tuned formula;
-    // "-o delay-matrix=<file>" caches the table there; "-o delay-matrix=build"
-    // (or absent) builds it fresh.  If the build cannot find enough to measure
-    // on a given device it leaves dm_valid false and the formula stands, so an
-    // untested device degrades rather than breaks.
-    const ArchArgs &dm_args = ctx->args;
-    std::string dm = dm_args.options.count("delay-matrix") ? dm_args.options["delay-matrix"].as<std::string>() : "build";
-    if (dm != "off") {
-        if (dm != "build")
-            ctx->settings[ctx->id("xilinx/delayMatrixFile")] = dm;
-        build_delay_matrix();
-    }
+    // predictDelay and criticality) as well as the router's A* guidance.
+    ensure_delay_matrix();
     apply_loc_constraints();
     init_clock_tree();
     assign_cell_tags();
@@ -1390,6 +1406,8 @@ void XilinxImpl::preRoute()
             ctx->nets.at(ctx->id("$PACKER_VCC_NET"))->constant_value = id_VCC;
         }
     }
+    // No-op after prePlace(); a reloaded placement gets the table here.
+    ensure_delay_matrix();
     find_source_sink_locs();
     pr_window_reserve();
     pr_window_index_nets();
