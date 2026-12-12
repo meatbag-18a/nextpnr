@@ -109,6 +109,9 @@ void XilinxImpl::init_part_resources()
                 continue;
             }
         }
+        const bool is_6lut_bel =
+                ctx->getBelType(bel) == id_SLICE_LUTX && (ctx->getBelLocation(bel).z & 0xF) == BEL_6LUT;
+        die_lut_positions += is_6lut_bel;
         if (!device_has_limits)
             continue;
         IdString bucket = getBelBucketForBel(bel);
@@ -140,12 +143,99 @@ bool XilinxImpl::getBelHidden(BelId bel) const
     return uncounted_bels.count(bel) != 0;
 }
 
-// After packing: the LUTs, flip-flops, DSPs and block RAMs a design needs are
-// its cells, as Vivado counts them (its DRC UTLZ-1 refuses 20801 LUT cells on
-// an xc7a35t even when two of them could share a LUT; a RAMB18E1 is half a
-// block RAM).
+// LUT positions (T1).  A position is a 6LUT bel with its 5LUT bel: the part's
+// LUT count (53200 on an xc7z020) counts positions.  A SLICE_LUTX cell takes a
+// whole position when it uses A6 or both outputs, or is an SRLC32E (A2-A6 and
+// the whole 32-bit shift register); every other one can share its position
+// with one more: a LUT1-5 beside another (the packer's carry DI feed-throughs
+// and LUT6_2 halves among them), a RAMD32 beside the other half of its pair,
+// an SRL16 beside another.  The same rule as the slice validity check
+// (xilinx_place.cc), which also needs the two to read at most five distinct
+// nets.  So a design needs at least  whole + ceil(pairable / 2)  positions:
+// a lower bound.  A design under it may still not legalise, and the placer
+// says so; a design over it cannot fit at all.
+XilinxImpl::LutPositions XilinxImpl::count_lut_positions() const
+{
+    LutPositions n;
+    for (auto &cell : ctx->cells) {
+        const CellInfo *ci = cell.second.get();
+        if (ci->type != id_SLICE_LUTX)
+            continue;
+        ++n.cells;
+        int inputs = 0, outputs = 0;
+        for (IdString a : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6})
+            inputs += ci->getPort(a) != nullptr;
+        for (IdString o : {id_O6, id_O5})
+            outputs += ci->getPort(o) != nullptr;
+        const std::string orig_type = str_or_default(ci->attrs, id_X_ORIG_TYPE);
+        const bool is_srl = ci->attrs.count(id_X_LUT_AS_SRL) != 0;
+        // An SRL16 has A1 and A6 tied high: six inputs, but two share a position.
+        const bool takes_whole_position = is_srl ? orig_type == "SRLC32E" : (inputs == 6 || outputs == 2);
+        if (takes_whole_position)
+            ++n.whole;
+        else
+            ++n.pairable;
+    }
+    n.lower_bound = n.whole + (n.pairable + 1) / 2;
+    return n;
+}
+
+// The positions a design may use: the part's LUT count, or every 6LUT bel of the die for a part that has the whole
+// die (part_limits zero: an xc7z020 is all of its die, 53200).
+int XilinxImpl::lut_positions_offered() const
+{
+    return part_limits.luts != 0 ? part_limits.luts : die_lut_positions;
+}
+
+void XilinxImpl::report_lut_positions() const
+{
+    const LutPositions n = count_lut_positions();
+    const int offered = lut_positions_offered();
+    if (offered != 0)
+        log_info("LUT positions: %d SLICE_LUTX cells need at least %d of %d positions (%d%%): %d whole, %d that can "
+                 "pair.\n",
+                 n.cells, n.lower_bound, offered, 100 * n.lower_bound / offered, n.whole, n.pairable);
+}
+
+// After placement: the positions that hold a LUT cell (6LUT, 5LUT or both).
+void XilinxImpl::report_placed_lut_positions() const
+{
+    pool<std::pair<int, int>> occupied;
+    int cells = 0;
+    for (auto &cell : ctx->cells) {
+        const CellInfo *ci = cell.second.get();
+        const bool is_placed_lut = ci->type == id_SLICE_LUTX && ci->bel != BelId();
+        if (!is_placed_lut)
+            continue;
+        ++cells;
+        // z: position (and slice) in bits 4 and up, the 6LUT or 5LUT bel in bits 0-3
+        occupied.insert({ci->bel.tile, ctx->getBelLocation(ci->bel).z >> 4});
+    }
+    const int offered = lut_positions_offered();
+    const int used = int(occupied.size());
+    if (offered != 0)
+        log_info("LUT positions after placement: %d SLICE_LUTX cells occupy %d of %d positions (%d%%).\n", cells,
+                 used, offered, 100 * used / offered);
+}
+
+// After packing: the flip-flops, DSPs and block RAMs a design needs are its
+// cells, as Vivado counts them (a RAMB18E1 is half a block RAM).  LUTs are
+// checked by positions, not cells (count_lut_positions): the packer itself
+// makes LUT cells that share a position (a LUT1 feed-through for a carry DI
+// in the 5LUT, the two halves of a LUT6_2, a RAMD32 pair), which a netlist
+// read by Vivado does not have, so a cell count refused designs that fit.
 void XilinxImpl::check_part_limits() const
 {
+    // LUT positions for every part: a part with the whole die has no other limit than the die, which the placer
+    // would only find out after a long search.
+    const LutPositions luts = count_lut_positions();
+    const int offered = lut_positions_offered();
+    const char *device = ctx->args.device.c_str();
+    const bool too_many_luts = luts.lower_bound > offered;
+    if (too_many_luts)
+        log_error("The design needs at least %d LUTs (%d LUT cells: %d that take a whole LUT, %d that can pair); %s "
+                  "has %d.\n",
+                  luts.lower_bound, luts.cells, luts.whole, luts.pairable, device, offered);
     const bool device_has_limits = part_limits.luts != 0;
     if (!device_has_limits)
         return;
@@ -156,8 +246,6 @@ void XilinxImpl::check_part_limits() const
     const int dsps = get_or_default(cells_in_bucket, id_DSP48E1, 0);
     const int ramb36 = get_or_default(cells_in_bucket, id_RAMB36E1, 0);
     const int ramb18 = get_or_default(cells_in_bucket, id_RAMB18E1, 0);
-    const int luts = get_or_default(cells_in_bucket, id_SLICE_LUTX, 0);
-    const char *device = ctx->args.device.c_str();
     const bool too_many_ffs = ffs > part_limits.ffs;
     if (too_many_ffs)
         log_error("The design needs %d flip-flops; %s has %d.\n", ffs, device, part_limits.ffs);
@@ -169,9 +257,6 @@ void XilinxImpl::check_part_limits() const
     if (too_many_brams)
         log_error("The design needs %d block RAMs (%d RAMB36E1, %d RAMB18E1); %s has %d.\n", (bram_halves + 1) / 2,
                   ramb36, ramb18, device, part_limits.bram36);
-    const bool too_many_luts = luts > part_limits.luts;
-    if (too_many_luts)
-        log_error("The design needs %d LUTs; %s has %d.\n", luts, device, part_limits.luts);
 }
 
 NEXTPNR_NAMESPACE_END

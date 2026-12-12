@@ -1993,5 +1993,6 @@ void XilinxImpl::pack()
                      outside ? stringf(" (%d in clusters rooted outside it)", outside).c_str() : "");
         }
     }
+    report_lut_positions();
 }
 NEXTPNR_NAMESPACE_END

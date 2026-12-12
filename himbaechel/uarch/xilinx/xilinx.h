@@ -309,6 +309,16 @@ struct XilinxImpl : HimbaechelAPI
     void init_part_resources();
     bool getBelHidden(BelId bel) const override;
     void check_part_limits() const;
+    // LUT positions (6LUT + 5LUT bel pairs) a design needs at least, and occupies once placed (part_resources.cc)
+    struct LutPositions
+    {
+        int cells = 0, whole = 0, pairable = 0, lower_bound = 0;
+    };
+    LutPositions count_lut_positions() const;
+    int die_lut_positions = 0; // the 6LUT bels of the die (init_part_resources)
+    int lut_positions_offered() const;
+    void report_lut_positions() const;
+    void report_placed_lut_positions() const;
 
     std::vector<XilinxCellTags> cell_tags;
     const XilinxCellTags *get_tags(const CellInfo *cell) const

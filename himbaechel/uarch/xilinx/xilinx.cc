@@ -1220,6 +1220,7 @@ void XilinxImpl::postPlace()
     ctx->assignArchInfo();
     check_user_bels();
     place_metrics(); // -o place-metrics: measures, changes nothing
+    report_placed_lut_positions();
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)
