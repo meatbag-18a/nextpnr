@@ -224,6 +224,25 @@ struct XilinxImpl : HimbaechelAPI
     void pr_window_constrain_cells();
     void pr_window_report();
 
+    // -o region=<prefix>:x0,y0,x1,y1 | <prefix>:none (soft_regions.cc): a floorplan hint.  The fabric cells of the
+    // hierarchy <prefix> get a Region constraint on the rectangle; nothing is exclusive, routing is free.
+    struct SoftRegion
+    {
+        std::string prefix;
+        bool none = false;
+        int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+        IdString name;        // the Region
+        int labelled = 0;     // cells the prefix covers
+        int constrained = 0;  // of those, the ones that got the Region
+        int positions = 0;    // LUT positions in the rectangle
+    };
+    std::vector<SoftRegion> soft_regions;
+    dict<IdString, int> soft_region_of_cell; // cell -> index into soft_regions (the "none" ones too)
+    void init_soft_regions();
+    int soft_region_label(const std::string &name) const;
+    void soft_regions_constrain_cells();
+    void soft_regions_report() const;
+
     // Flow management
     void parse_xdc(const std::string &filename);
     void pack() override;
@@ -315,6 +334,7 @@ struct XilinxImpl : HimbaechelAPI
         int cells = 0, whole = 0, pairable = 0, lower_bound = 0;
     };
     LutPositions count_lut_positions() const;
+    bool lut_takes_whole_position(const CellInfo *ci) const;
     int die_lut_positions = 0; // the 6LUT bels of the die (init_part_resources)
     int lut_positions_offered() const;
     void report_lut_positions() const;

@@ -147,6 +147,13 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
+    specific.add_options()("region", po::value<std::vector<std::string>>(),
+                           "<prefix>:x0,y0,x1,y1 (tile grid, inclusive; repeatable): place the CLB, BRAM and DSP cells "
+                           "of the hierarchy <prefix> in that rectangle. Soft: other cells may be placed there and any "
+                           "net may route through. <prefix>:none exempts a sub-hierarchy; the longest prefix wins. "
+                           "Unnamed cells follow the nets they drive, then their neighbours (soft_regions.cc)");
+    specific.add_options()("region-labels", po::value<std::string>(),
+                           "with -o region: write \"<cell>\\t<prefix or ->\\t<constrained 0/1>\" for every cell here");
     specific.add_options()("macro-region", po::value<std::string>(),
                            "<prefix>:<buffer>[:<rows>][,...]: confine every cell whose name begins with <prefix> to the "
                            "clock region of the placed regional buffer (BUFHCE/BUFR/BUFIO) <buffer>, not only its clock "
@@ -285,6 +292,7 @@ void XilinxImpl::init(Context *ctx)
     }
     init_part_resources();
     init_pr_window();
+    init_soft_regions();
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
@@ -1201,6 +1209,8 @@ void XilinxImpl::prePlace()
     // predictDelay and criticality) as well as the router's A* guidance.
     ensure_delay_matrix();
     apply_loc_constraints();
+    // After the LOC constraints: a cell that has its bel is left alone.
+    soft_regions_constrain_cells();
     init_clock_tree();
     assign_cell_tags();
     index_control_sets();
@@ -1240,6 +1250,7 @@ void XilinxImpl::postPlace()
     check_user_bels();
     place_metrics(); // -o place-metrics: measures, changes nothing
     report_placed_lut_positions();
+    soft_regions_report();
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)

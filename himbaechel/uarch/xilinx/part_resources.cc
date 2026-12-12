@@ -154,6 +154,19 @@ bool XilinxImpl::getBelHidden(BelId bel) const
 // nets.  So a design needs at least  whole + ceil(pairable / 2)  positions:
 // a lower bound.  A design under it may still not legalise, and the placer
 // says so; a design over it cannot fit at all.
+bool XilinxImpl::lut_takes_whole_position(const CellInfo *ci) const
+{
+    int inputs = 0, outputs = 0;
+    for (IdString a : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6})
+        inputs += ci->getPort(a) != nullptr;
+    for (IdString o : {id_O6, id_O5})
+        outputs += ci->getPort(o) != nullptr;
+    const std::string orig_type = str_or_default(ci->attrs, id_X_ORIG_TYPE);
+    const bool is_srl = ci->attrs.count(id_X_LUT_AS_SRL) != 0;
+    // An SRL16 has A1 and A6 tied high: six inputs, but two share a position.
+    return is_srl ? orig_type == "SRLC32E" : (inputs == 6 || outputs == 2);
+}
+
 XilinxImpl::LutPositions XilinxImpl::count_lut_positions() const
 {
     LutPositions n;
@@ -162,16 +175,7 @@ XilinxImpl::LutPositions XilinxImpl::count_lut_positions() const
         if (ci->type != id_SLICE_LUTX)
             continue;
         ++n.cells;
-        int inputs = 0, outputs = 0;
-        for (IdString a : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6})
-            inputs += ci->getPort(a) != nullptr;
-        for (IdString o : {id_O6, id_O5})
-            outputs += ci->getPort(o) != nullptr;
-        const std::string orig_type = str_or_default(ci->attrs, id_X_ORIG_TYPE);
-        const bool is_srl = ci->attrs.count(id_X_LUT_AS_SRL) != 0;
-        // An SRL16 has A1 and A6 tied high: six inputs, but two share a position.
-        const bool takes_whole_position = is_srl ? orig_type == "SRLC32E" : (inputs == 6 || outputs == 2);
-        if (takes_whole_position)
+        if (lut_takes_whole_position(ci))
             ++n.whole;
         else
             ++n.pairable;
