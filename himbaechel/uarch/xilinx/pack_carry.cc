@@ -209,6 +209,93 @@ void XC7Packer::pack_carries()
 
     log_info("   Grouped %d MUXCYs and %d XORCYs into %d chains.\n", muxcy_count, xorcy_count, int(root_muxcys.size()));
 
+    // -o carry-trim=on: drop the positions at the end of a chain whose sum (O) and carry (CO)
+    // nothing reads, now or further up the chain. yosys pads every $alu to a whole CARRY4
+    // (arith_map.v: S = 0, DI = 0 above the result), and an adder whose top bits went unused
+    // leaves positions too. Their S and DI are don't-cares, yet each took a LUT position: a GND
+    // feed-through on S. Dropped, the CARRY4 keeps the bel but those S/DI pins stay unconnected,
+    // so the LUTs of those positions are free for other logic (the 6LUT's O6 still drives the
+    // unused S, which nothing downstream reads).
+    const std::string trim_opt =
+            ctx->args.options.count("carry-trim") ? ctx->args.options.at("carry-trim").as<std::string>() : "off";
+    if (trim_opt != "on" && trim_opt != "off")
+        log_error("-o carry-trim=%s: expected on or off\n", trim_opt.c_str());
+    if (trim_opt == "on") {
+        int dropped = 0, dropped_luts = 0;
+        std::vector<CellInfo *> maybe_unread;
+        for (auto &grp : groups) {
+            const int n = int(grp.muxcys.size());
+            auto next_in_chain = [&](int i, const PortRef &usr) {
+                return i + 1 < n && usr.port == id_CI &&
+                       (usr.cell == grp.muxcys.at(i + 1) || usr.cell == grp.xorcys.at(i + 1));
+            };
+            int last_live = -1;
+            for (int i = 0; i < n; i++) {
+                CellInfo *muxcy = grp.muxcys.at(i), *xorcy = grp.xorcys.at(i);
+                NetInfo *o = xorcy ? xorcy->getPort(id_O) : nullptr;
+                bool read = o != nullptr && o->users.entries() > 0;
+                NetInfo *co = muxcy->getPort(id_O);
+                if (co != nullptr)
+                    for (auto &usr : co->users)
+                        if (!next_in_chain(i, usr))
+                            read = true;
+                if (read)
+                    last_live = i;
+            }
+            // a chain nothing reads at all is left as it was (-o sweep=on removes it)
+            if (last_live < 0 || last_live == n - 1)
+                continue;
+            for (int i = last_live + 1; i < n; i++) {
+                for (CellInfo *ci : {grp.muxcys.at(i), grp.xorcys.at(i)}) {
+                    if (ci == nullptr)
+                        continue;
+                    for (auto &port : ci->ports) {
+                        NetInfo *net = port.second.net;
+                        if (net == nullptr)
+                            continue;
+                        if (port.second.type == PORT_IN && net->driver.cell != nullptr)
+                            maybe_unread.push_back(net->driver.cell);
+                    }
+                    std::vector<IdString> ports;
+                    for (auto &port : ci->ports)
+                        ports.push_back(port.first);
+                    for (IdString p : ports)
+                        ci->disconnectPort(p);
+                    packed_cells.insert(ci->name);
+                }
+                ++dropped;
+            }
+            grp.muxcys.resize(last_live + 1);
+            grp.xorcys.resize(last_live + 1);
+        }
+        // LUTs that fed only the dropped S/DI pins (yosys rarely leaves any: nearly all are constants)
+        const pool<IdString> plain_luts{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5, id_LUT6, id_INV};
+        while (!maybe_unread.empty()) {
+            CellInfo *ci = maybe_unread.back();
+            maybe_unread.pop_back();
+            if (!plain_luts.count(ci->type) || packed_cells.count(ci->name) || ci->attrs.count(ctx->id("KEEP")) ||
+                ci->attrs.count(ctx->id("keep")))
+                continue;
+            NetInfo *o = ci->getPort(id_O);
+            if (o == nullptr || o->users.entries() > 0)
+                continue;
+            std::vector<IdString> ports;
+            for (auto &port : ci->ports) {
+                ports.push_back(port.first);
+                NetInfo *net = port.second.net;
+                if (port.second.type == PORT_IN && net != nullptr && net->driver.cell != nullptr)
+                    maybe_unread.push_back(net->driver.cell);
+            }
+            for (IdString p : ports)
+                ci->disconnectPort(p);
+            packed_cells.insert(ci->name);
+            ++dropped_luts;
+        }
+        flush_cells();
+        log_info("   Dropped %d carry positions whose outputs nothing reads (and %d LUTs that fed only those).\n",
+                 dropped, dropped_luts);
+    }
+
     // LUTs that can share a carry position with a second LUT. A LUT6 needs the whole LUT, so it can
     // drive S only when DI does not need the 5LUT (see is_lut below).
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};

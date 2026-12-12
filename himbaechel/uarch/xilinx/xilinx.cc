@@ -141,6 +141,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("carry-di-bypass", po::value<std::string>(),
                            "always (default): a CARRY4 DI comes in on the slice bypass pin [A-D]X whenever the pin "
                            "may take it; fit: only when the 5LUT cannot hold it beside the S LUT");
+    specific.add_options()("carry-trim", po::value<std::string>(),
+                           "on: drop the carry chain positions above the last one whose sum or carry output is read "
+                           "(yosys pads every adder to a whole CARRY4); their LUT positions become free (off by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
