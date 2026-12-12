@@ -2141,7 +2141,16 @@ void XilinxImpl::assign_cell_tags()
                                            ci->cluster != ClusterId() && drv->cluster == ci->cluster &&
                                            drv->constr_x == ci->constr_x && drv->constr_y == ci->constr_y &&
                                            drv->constr_abs_z && drv->constr_z == ((i << 4) | BEL_5LUT);
-                if (from_own_5lut)
+                // A design reloaded after placement (--no-pack --no-place) has the bels but
+                // not the packer's clusters: there the own 5LUT is the one placed in this
+                // position of the CARRY4's slice.
+                bool in_own_5lut_bel = false;
+                if (drv != nullptr && drv->type == id_SLICE_LUTX && drv->bel != BelId() && ci->bel != BelId()) {
+                    Loc cl = ctx->getBelLocation(ci->bel), dl = ctx->getBelLocation(drv->bel);
+                    const int half = cl.z >> 6; // which of the tile's two slices
+                    in_own_5lut_bel = dl.x == cl.x && dl.y == cl.y && dl.z == ((((half << 2) | i) << 4) | BEL_5LUT);
+                }
+                if (from_own_5lut || in_own_5lut_bel)
                     continue;
                 if (ct.carry.x_sigs[i] == nullptr)
                     ct.carry.x_sigs[i] = di;
