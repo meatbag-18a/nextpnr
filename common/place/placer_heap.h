@@ -61,6 +61,10 @@ struct PlacerHeapCfg
     bool parallelRefine;
     bool chainRipup;
     int cell_placement_timeout;
+    // The main loop ends after this many iterations in a row without a better legal placement (5 unless an arch
+    // changes it).  The legal wirelength is noisy from one iteration to the next, so a short patience can end the
+    // loop on a plateau that a few more iterations would have left.
+    int patience = 5;
 
     int hpwl_scale_x, hpwl_scale_y;
     int spread_scale_x, spread_scale_y;

@@ -314,7 +314,11 @@ class HeAPPlacer
                      cfg.cell_placement_timeout);
         else
             log_info("Running main analytical placer.\n");
-        while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8) && !(cfg.legaliseOnly && iter > 0)) {
+        if (cfg.patience != 5)
+            log_info("    patience: stop after %d iterations without a better legal placement (default 5)\n",
+                     cfg.patience);
+        int best_iter = 0;
+        while (stalled < cfg.patience && (solved_hpwl <= legal_hpwl * 0.8) && !(cfg.legaliseOnly && iter > 0)) {
             // Alternate between particular bel types and all bels
             for (auto &run : heap_runs) {
                 auto run_startt = std::chrono::high_resolution_clock::now();
@@ -378,6 +382,7 @@ class HeAPPlacer
 
             if (legal_hpwl < best_hpwl) {
                 best_hpwl = legal_hpwl;
+                best_iter = iter + 1;
                 stalled = 0;
                 // Save solution
                 solution.clear();
@@ -396,6 +401,13 @@ class HeAPPlacer
             ctx->yield();
             ++iter;
         }
+        // Which iteration is kept, and which of the loop's conditions ended it
+        log_info("    best legal placement: iteration #%d of %d, wirelen = %d; stopped %s\n", best_iter, iter,
+                 int(best_hpwl),
+                 (cfg.legaliseOnly && iter > 0)
+                         ? "after one pass (legalise only)"
+                         : stalled >= cfg.patience ? "after the patience ran out"
+                                                   : "because the solved wirelength passed 80% of the legal one");
 
         // Remove any previous binding
         for (auto &sc : solution) {

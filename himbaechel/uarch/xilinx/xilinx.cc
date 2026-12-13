@@ -151,6 +151,9 @@ po::options_description XilinxImpl::getUArchOptions()
                            "F (0.3 to 1): the analytic placer spreads LUTs to at most this fraction of the LUT positions "
                            "of every tile, e.g. 0.72. Without it --placer-heap-beta counts the 6LUT and the 5LUT bel of "
                            "a position, so 0.5 lets an area fill completely (the default, unchanged)");
+    specific.add_options()("heap-patience", po::value<int>(),
+                           "N (1 to 1000): the analytic placer stops after N iterations in a row without a better "
+                           "legal placement (default 5); the placement with the least legal wirelength is kept");
     specific.add_options()("region", po::value<std::vector<std::string>>(),
                            "<prefix>:x0,y0,x1,y1 (tile grid, inclusive; repeatable): place the CLB, BRAM and DSP cells "
                            "of the hierarchy <prefix> in that rectangle. Soft: other cells may be placed there and any "
@@ -1287,6 +1290,14 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
         // Place memory first, because they require entire SLICEMs
         return tags->lut.is_memory ? 100 : 1;
     };
+
+    // -o heap-patience=N: how many iterations without a better legal placement end HeAP's main loop.
+    if (ctx->args.options.count("heap-patience")) {
+        const int patience = ctx->args.options.at("heap-patience").as<int>();
+        if (patience < 1 || patience > 1000)
+            log_error("-o heap-patience=%d: want 1 to 1000 iterations\n", patience);
+        cfg.patience = patience;
+    }
 
     // -o lut-density=F: a real density target for LUTs.  The spreader counts LUT cells against LUT bels, two per
     // position, but most cells block the other bel of their position, so its beta is not a density.  The target is
