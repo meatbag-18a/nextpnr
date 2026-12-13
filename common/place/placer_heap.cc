@@ -1242,8 +1242,7 @@ class HeAPPlacer
             // At the moment we don't follow the full HeAP algorithm using cuts for legalisation, instead using
             // the simple greedy largest-macro-first approach.
             for (auto cell : p->solve_cells) {
-                remaining.emplace(p->chain_size[cell->name] * p->cfg.get_cell_legalisation_weight(ctx, cell),
-                                  cell->name);
+                remaining.emplace(legalise_priority(cell), cell->name);
             }
             ripup_radius = 2;
             chain_ripup_radius = std::max(p->max_x, p->max_y); // only ripup chains as last resort
@@ -1363,7 +1362,10 @@ class HeAPPlacer
                 }
             }
 
+            const int region_limit = in_a_region(ci) ? region_attempt_limit(ci) : 0;
             while (!placed) {
+                if (region_limit > 0 && total_iters_for_cell > region_limit)
+                    region_placement_failed(ci);
                 if (p->cfg.cell_placement_timeout > 0 && total_iters_for_cell > p->cfg.cell_placement_timeout)
                     log_error("Unable to find legal placement for cell '%s' of type '%s' after %d attempts, check "
                               "constraints and "
@@ -1423,8 +1425,7 @@ class HeAPPlacer
                     if (bound != nullptr) {
                         p->unbind_ctrl_set(bound->bel);
                         ctx->unbindBel(bound->bel);
-                        remaining.emplace(p->chain_size[bound->name] * p->cfg.get_cell_legalisation_weight(ctx, bound),
-                                          bound->name);
+                        remaining.emplace(legalise_priority(bound), bound->name);
                     }
                     p->bind_ctrl_set(bestBel, ci->name);
                     ctx->bindBel(bestBel, ci, STRENGTH_WEAK);
@@ -1462,6 +1463,125 @@ class HeAPPlacer
         typedef decltype(CellInfo::udata) cell_udata_t;
         cell_udata_t dont_solve = std::numeric_limits<cell_udata_t>::max();
         std::priority_queue<std::pair<int, IdString>> remaining;
+
+        static bool in_a_region(const CellInfo *cell) { return cell->region != nullptr && cell->region->constr_bels; }
+
+        // Cells with a region constraint are legalised as if the unconstrained cells were not there: they come
+        // first in the queue (largest macro first among them, as before), and an unconstrained cell never takes
+        // the site of one (keeps_its_place).  A chain can take a site from single cells only, never from another
+        // chain (unless cfg.chainRipup), and a constrained cell cannot leave its region: were the unconstrained
+        // chains placed first, they could use up the carry columns of the region, and a constrained chain would
+        // search it for ever.  The unconstrained cells have the rest of the device.  Nothing changes in a design
+        // without regions.
+        int legalise_priority(CellInfo *cell)
+        {
+            const int prio = p->chain_size[cell->name] * p->cfg.get_cell_legalisation_weight(ctx, cell);
+            if (!in_a_region(cell))
+                return prio;
+            const int first = 1 << 28;
+            return first + std::max(0, std::min(prio, first));
+        }
+        static bool keeps_its_place(const CellInfo *bound, const CellInfo *wants)
+        {
+            return in_a_region(bound) && !in_a_region(wants);
+        }
+
+        // A cell with a region constraint only ever looks at the tiles of its region, so its search is bounded:
+        // enough attempts for the search radius to reach its maximum, and then for 64 looks at every tile of the
+        // region that has bels for it.
+        int region_attempt_limit(CellInfo *ci)
+        {
+            auto &r = p->constraint_region_bounds[ci->region->name];
+            int64_t tiles = 0;
+            for (int x = std::max(0, r.x0); x <= r.x1 && x < int(fb->size()); x++)
+                for (int y = std::max(0, r.y0); y <= r.y1 && y < int(fb->at(x).size()); y++)
+                    if (!fb->at(x).at(y).empty())
+                        ++tiles;
+            const int64_t max_radius = std::max(p->max_x, p->max_y);
+            const int64_t limit = 5 * (max_radius + 2) * (max_radius + 2) + 64 * std::max<int64_t>(tiles, 16);
+            return int(std::min<int64_t>(limit, std::numeric_limits<int>::max() - 1));
+        }
+
+        // No place in its region for a constrained cell: say what the region holds.
+        [[noreturn]] void region_placement_failed(CellInfo *ci)
+        {
+            auto &r = p->constraint_region_bounds[ci->region->name];
+            int sites = 0, free_sites = 0, by_region = 0, by_other_region = 0, by_unconstrained = 0, by_fixed = 0;
+            for (int x = std::max(0, r.x0); x <= r.x1 && x < int(fb->size()); x++)
+                for (int y = std::max(0, r.y0); y <= r.y1 && y < int(fb->at(x).size()); y++)
+                    for (auto bel : fb->at(x).at(y)) {
+                        if (!ci->testRegion(bel))
+                            continue;
+                        ++sites;
+                        const CellInfo *bound = ctx->getBoundBelCell(bel);
+                        if (bound == nullptr)
+                            ++free_sites;
+                        else if (bound->belStrength > STRENGTH_STRONG)
+                            ++by_fixed;
+                        else if (bound->region == ci->region)
+                            ++by_region;
+                        else if (bound->region != nullptr)
+                            ++by_other_region;
+                        else
+                            ++by_unconstrained;
+                    }
+            // Where the whole cluster could go: root sites whose other bels exist inside the region (an arch may
+            // allow a cluster on some of its bels only: an xc7 carry chain starts in the first slice of a tile),
+            // and those of them where every bel is free now.
+            int root_sites = sites, root_sites_free = free_sites;
+            if (ci->cluster != ClusterId()) {
+                root_sites = 0;
+                root_sites_free = 0;
+                for (int x = std::max(0, r.x0); x <= r.x1 && x < int(fb->size()); x++)
+                    for (int y = std::max(0, r.y0); y <= r.y1 && y < int(fb->at(x).size()); y++)
+                        for (auto bel : fb->at(x).at(y)) {
+                            std::vector<std::pair<CellInfo *, BelId>> targets;
+                            if (!ctx->getClusterPlacement(ci->cluster, bel, targets))
+                                continue;
+                            bool inside = true, all_free = true;
+                            for (auto &target : targets) {
+                                inside &= target.first->testRegion(target.second);
+                                all_free &= ctx->getBoundBelCell(target.second) == nullptr;
+                            }
+                            if (!inside)
+                                continue;
+                            ++root_sites;
+                            root_sites_free += all_free;
+                        }
+            }
+            int same_type = 1, members = 1;
+            if (ci->cluster != ClusterId() && p->cluster2cells.count(ci->cluster)) {
+                same_type = 0;
+                members = 0;
+                for (auto member : p->cluster2cells.at(ci->cluster)) {
+                    ++members;
+                    if (member->type == ci->type)
+                        ++same_type;
+                }
+            }
+            int waiting = 0; // cells of this type and region that are not placed yet, this one included
+            for (auto cell : p->solve_cells) {
+                if (cell->region != ci->region || cell->type != ci->type)
+                    continue;
+                if (cell->cluster != ClusterId() && p->cluster2cells.count(cell->cluster)) {
+                    for (auto member : p->cluster2cells.at(cell->cluster))
+                        if (member->type == ci->type && member->bel == BelId())
+                            ++waiting;
+                } else if (cell->bel == BelId()) {
+                    ++waiting;
+                }
+            }
+            log_error("Unable to find legal placement for cell '%s' of type '%s' in its region '%s' (X%d..%d Y%d..%d) "
+                      "after %d attempts.  Its cluster has %d cells, %d of them %s; %d %s cells of the region are "
+                      "not placed yet.  The region has %d %s sites: %d free, %d occupied by cells of this region, "
+                      "%d by cells of another region, %d by unconstrained cells, %d by fixed cells.  The whole "
+                      "cluster fits inside the region from %d of them, and at %d of those all its bels are free "
+                      "(the other cells of those tiles must still be legal beside it).\n",
+                      ctx->nameOf(ci), ci->type.c_str(ctx), ci->region->name.c_str(ctx), r.x0, r.x1, r.y0, r.y1,
+                      total_iters_for_cell, members, same_type, ci->type.c_str(ctx), waiting, ci->type.c_str(ctx),
+                      sites, ci->type.c_str(ctx), free_sites, by_region, by_other_region, by_unconstrained, by_fixed,
+                      root_sites, root_sites_free);
+        }
 
         std::pair<int, int> pick_random_loc_for_cell(CellInfo *ci)
         {
@@ -1510,6 +1630,8 @@ class HeAPPlacer
                         // Only rip up cells without constraints
                         if (bound->cluster != ClusterId() || bound->belStrength > STRENGTH_WEAK)
                             continue;
+                        if (keeps_its_place(bound, ci))
+                            continue;
                         ctx->unbindBel(bound->bel);
                     }
                     // Provisionally bind the bel
@@ -1551,9 +1673,7 @@ class HeAPPlacer
                         // It's legal, and we've tried enough. Finish.
                         if (bound != nullptr) {
                             p->unbind_ctrl_set(sz);
-                            remaining.emplace(p->chain_size[bound->name] *
-                                                      p->cfg.get_cell_legalisation_weight(ctx, bound),
-                                              bound->name);
+                            remaining.emplace(legalise_priority(bound), bound->name);
                         }
                         Loc loc = ctx->getBelLocation(sz);
                         p->bind_ctrl_set(sz, ci->name);
@@ -1595,6 +1715,8 @@ class HeAPPlacer
                         if (bound->belStrength > (p->cfg.chainRipup ? STRENGTH_STRONG : STRENGTH_WEAK))
                             goto fail;
                         if (bound->cluster != ClusterId() && (!p->cfg.chainRipup || radius < chain_ripup_radius))
+                            goto fail;
+                        if (keeps_its_place(bound, ci))
                             goto fail;
                     }
                 }
@@ -1654,9 +1776,7 @@ class HeAPPlacer
                     // Where we have ripped up cells; add them to the queue
                     if (move.second != nullptr && (move.second->cluster == ClusterId() ||
                                                    ctx->getClusterRootCell(move.second->cluster) == move.second))
-                        remaining.emplace(p->chain_size[move.second->name] *
-                                                  p->cfg.get_cell_legalisation_weight(ctx, move.second),
-                                          move.second->name);
+                        remaining.emplace(legalise_priority(move.second), move.second->name);
                 }
 
                 placed = true;

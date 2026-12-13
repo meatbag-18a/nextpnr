@@ -259,7 +259,8 @@ void XilinxImpl::soft_regions_constrain_cells()
             log_info("Soft region '%s': none, %d cells left free.\n", r.prefix.c_str(), r.labelled);
             continue;
         }
-        r.name = ctx->id(stringf("$SOFT_REGION%d", int(i)));
+        // the prefix is in the name for the placer's messages
+        r.name = ctx->id(stringf("$SOFT_REGION%d[%s]", int(i), r.prefix.c_str()));
         ctx->createRectangularRegion(r.name, r.x0, r.y0, r.x1, r.y1);
         dict<IdString, int> fabric_bels;
         int positions = 0;
