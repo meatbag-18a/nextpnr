@@ -1819,6 +1819,7 @@ static void sweep_unread_logic(Context *ctx)
 void XilinxImpl::pack()
 {
     const ArchArgs &args = ctx->args;
+    packed_here = true;
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
@@ -1995,4 +1996,24 @@ void XilinxImpl::pack()
     }
     report_lut_positions();
 }
+// A design reloaded after packing (--no-pack, e.g. --no-pack --no-place to route a written placement) never runs
+// pack(), which reads the XDC and derives the clocks of MMCM, PLL and clock-buffer outputs from it, and the JSON
+// does not carry clock constraints: every clock was then timed at --freq. Here such a run reads the create_clock
+// commands of the XDC again and derives the other clocks with the packer's own pass (it runs on the packed cell
+// types: they are the ones generate_constraints() sees during packing). Called from prePlace() and preRoute(),
+// once; a run that packed does nothing here.
+void XilinxImpl::ensure_clock_constraints()
+{
+    if (packed_here || clocks_attempted)
+        return;
+    clocks_attempted = true;
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("xdc"))
+        return;
+    log_info("Reloaded design: reading the clock constraints of the XDC file again\n");
+    parse_xdc(args.options.at("xdc").as<std::string>(), true);
+    XC7Packer packer(ctx, this);
+    packer.generate_constraints();
+}
+
 NEXTPNR_NAMESPACE_END

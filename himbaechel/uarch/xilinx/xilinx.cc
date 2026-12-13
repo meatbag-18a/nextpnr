@@ -1206,6 +1206,8 @@ void XilinxImpl::ensure_delay_matrix()
 
 void XilinxImpl::prePlace()
 {
+    // Before anything that times the design (a reload with --no-pack).
+    ensure_clock_constraints();
     // After apply_holdbufs(): its buffers are LUT cells too.
     apply_holdbufs();
     check_part_limits();
@@ -1467,6 +1469,8 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 
 void XilinxImpl::preRoute()
 {
+    // A reloaded placement (--no-pack --no-place): its clocks before the router times it.
+    ensure_clock_constraints();
     if (!cell_tags_set) {
         // We loaded a pre-placed design. Need to set tags and update bel-cell map
         assign_cell_tags();

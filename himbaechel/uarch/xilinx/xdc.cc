@@ -37,7 +37,7 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
-void XilinxImpl::parse_xdc(const std::string &filename)
+void XilinxImpl::parse_xdc(const std::string &filename, bool clocks_only)
 {
     auto in = open_ifstream_and_log_error(filename, "XDC file");
     log_info("Parsing XDC file...\n");
@@ -360,6 +360,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
         if (arguments.empty())
             continue;
         std::string &cmd = arguments.front();
+        // A reloaded design keeps the properties and multicycle tags as cell attributes in its JSON, but not the
+        // clock periods: those are read again, and only those.
+        if (clocks_only && cmd != "create_clock")
+            continue;
 
         if (cmd == "set_property") {
             std::vector<std::pair<std::string, std::string>> arg_pairs;

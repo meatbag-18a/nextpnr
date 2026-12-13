@@ -244,7 +244,9 @@ struct XilinxImpl : HimbaechelAPI
     void soft_regions_report() const;
 
     // Flow management
-    void parse_xdc(const std::string &filename);
+    // clocks_only: read only the create_clock commands (a reloaded design, see ensure_clock_constraints())
+    void parse_xdc(const std::string &filename, bool clocks_only = false);
+    void ensure_clock_constraints();
     void pack() override;
     void apply_loc_constraints(const pool<IdString> &only_types = {});
     std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name) const;
@@ -361,6 +363,8 @@ struct XilinxImpl : HimbaechelAPI
     int dm_max_explore = 4000000;
     bool dm_valid = false;
     bool dm_attempted = false; // ensure_delay_matrix() ran (whatever the outcome)
+    bool packed_here = false;   // pack() ran in this process (it reads the XDC and derives the clocks)
+    bool clocks_attempted = false; // ensure_clock_constraints() ran
     // Out-of-window connections are extrapolated from the measured window
     // edge at these marginal rates (ps per tile), derived from dm_delay
     // itself -- so a loaded matrix and a freshly built one price long
