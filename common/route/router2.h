@@ -135,6 +135,11 @@ struct Router2Cfg
     int partition_end_iter = 0;
     // Worker threads for the partitioned phase: --threads, else the hardware's.  Does not affect results.
     int partition_threads = 1;
+    // router2/specBatch=N: route the serial (root) bin in batches of up to N nets, searched concurrently against
+    // a frozen state and committed in order (see spec_route_list in router2.cc).  Results depend on N, never on
+    // the thread count.  0/1 = off (historical loop).  router2/specMt: batch inside the thread bins too.
+    int spec_batch = 0;
+    bool spec_mt = false;
 };
 
 void router2(Context *ctx, const Router2Cfg &cfg);

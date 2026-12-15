@@ -29,6 +29,7 @@
 #include "router2.h"
 
 #include <algorithm>
+#include <atomic>
 #include <boost/container/flat_map.hpp>
 #include <chrono>
 #include <condition_variable>
@@ -116,10 +117,37 @@ struct Router2
         static constexpr int RESERVED_UNAVAILABLE = -2;
         // The notional location of the wire, to guarantee thread safety
         int16_t x = 0, y = 0;
-        // Visit data
+        // Visit data (the router's own contexts, which are spatially disjoint; see VisitState)
         PipId pip_fwd, pip_bwd;
         static constexpr float NOT_VISITED = std::numeric_limits<float>::max();
         float cost_fwd = NOT_VISITED, cost_bwd = NOT_VISITED;
+    };
+
+    // Private visit data for a context that searches wires another context is searching at the same time
+    // (router2/specBatch workers; ThreadContext::vs).  Per direction (0 = fwd, 1 = bwd): the lowest delay this
+    // search pushed the wire at and the pip that pushed it.  A context without one (vs == nullptr) uses the
+    // fields in PerWireData and shared_expanded, as always.
+    struct VisitEntry
+    {
+        PipId pip;
+        float cost = PerWireData::NOT_VISITED;
+    };
+    struct VisitState
+    {
+        std::vector<VisitEntry> v[2];
+        // Lowest delay each wire's pips were walked at in this search, per direction; kept for
+        // router2/staleSkip=expand (empty otherwise).
+        std::vector<float> expanded[2];
+        void init(size_t n, bool track_expanded)
+        {
+            for (int d = 0; d < 2; d++) {
+                v[d].assign(n, VisitEntry());
+                if (track_expanded)
+                    expanded[d].assign(n, PerWireData::NOT_VISITED);
+                else
+                    expanded[d].clear();
+            }
+        }
     };
 
     struct PerResourceData
@@ -281,8 +309,9 @@ struct Router2
                 }
             }
         }
-        if (cfg.stale_skip == Router2Cfg::STALE_SKIP_EXPAND)
-            for (auto &v : expanded_delay)
+        track_expanded = cfg.stale_skip == Router2Cfg::STALE_SKIP_EXPAND;
+        if (track_expanded)
+            for (auto &v : shared_expanded)
                 v.assign(flat_wires.size(), PerWireData::NOT_VISITED);
     }
 
@@ -341,6 +370,23 @@ struct Router2
 
     double curr_cong_weight, hist_cong_weight, estimate_weight;
 
+    // One net of a speculative batch (router2/specBatch): the arcs it re-routes (in route_net's order) and keeps,
+    // and the binds its search made to the net's own tree (nd.wires) against the batch snapshot; fresh = the wire
+    // entered the tree, so committing it takes one curr_cong increment.
+    struct SpecBind
+    {
+        int wire;
+        bool fresh;
+    };
+    struct SpecItem
+    {
+        NetInfo *net = nullptr;
+        std::vector<std::pair<store_index<PortRef>, size_t>> arcs, kept;
+        std::vector<SpecBind> binds;
+        bool ok = false;
+        int64_t us = 0; // search time (counters only)
+    };
+
     struct ThreadContext
     {
         // Nets to route
@@ -354,7 +400,15 @@ struct Router2
         // Special case where one net has multiple logical arcs to the same physical sink
         pool<WireId> processed_sinks;
 
-        std::vector<int> dirty_wires;
+        // Wires whose visit entry this context set, per direction (reset_wires clears them)
+        std::vector<int> dirty_wires[2];
+        // Private visit data (router2/specBatch workers); nullptr = PerWireData's visit fields
+        VisitState *vs = nullptr;
+        // router2/specBatch (see spec_route_list): a speculative search binds into its own net's tree only, never
+        // into curr_cong, and logs the binds here; spec_fresh holds the wires it added to the tree (their
+        // curr_cong does not count this net yet).
+        std::vector<SpecBind> *spec_record = nullptr;
+        pool<int> spec_fresh;
 
         // Thread bounding box
         BoundingBox bb;
@@ -526,8 +580,10 @@ struct Router2
         ad.pre_routed = false;
     }
 
+    // own_uncounted: wire is bound to this net, but curr_cong does not count that use yet (a speculative search's
+    // own new bind; see ThreadContext::spec_fresh)
     float score_wire_for_arc(NetInfo *net, store_index<PortRef> user, size_t phys_pin, WireId wire, PipId pip,
-                             float crit_weight)
+                             float crit_weight, bool own_uncounted = false)
     {
         auto &wd = wire_data(wire);
         auto &nd = nets.at(net->udata);
@@ -539,7 +595,8 @@ struct Router2
         float resource_present_cost = 0.0f;
         int source_uses = 0;
         if (nd.wires.count(wire)) {
-            overuse -= 1;
+            if (!own_uncounted) // curr_cong counts this net's use of the wire, except in a speculative search
+                overuse -= 1;
             source_uses = nd.wires.at(wire).second;
         }
         float present_cost = 1.0f + overuse * curr_cong_weight * crit_weight;
@@ -857,26 +914,46 @@ struct Router2
         } while (did_something);
     }
 
-    // Lowest delay each wire's pips were walked at in the current search, per direction (fwd, bwd); only kept for
-    // router2/staleSkip=expand.  Reset with the visit data through dirty_wires.
-    std::vector<float> expanded_delay[2];
+    // Lowest delay each wire's pips were walked at in the current search, per direction (fwd, bwd), for contexts
+    // without a private VisitState; only kept for router2/staleSkip=expand (track_expanded).  Reset with the visit
+    // data through dirty_wires.
+    bool track_expanded = false;
+    std::vector<float> shared_expanded[2];
+
+    // Visit-data accessors: the context's private VisitState if it has one, else PerWireData's fields
+    float &visit_cost(ThreadContext &t, int dir, int wire)
+    {
+        if (t.vs != nullptr)
+            return t.vs->v[dir][wire].cost;
+        auto &wd = flat_wires[wire];
+        return dir ? wd.cost_bwd : wd.cost_fwd;
+    }
+    PipId &visit_pip(ThreadContext &t, int dir, int wire)
+    {
+        if (t.vs != nullptr)
+            return t.vs->v[dir][wire].pip;
+        auto &wd = flat_wires[wire];
+        return dir ? wd.pip_bwd : wd.pip_fwd;
+    }
+    std::vector<float> &visit_expanded(ThreadContext &t, int dir)
+    {
+        return t.vs != nullptr ? t.vs->expanded[dir] : shared_expanded[dir];
+    }
 
     // Called for each popped queue entry that reaches the pip walk (dir 0 = fwd, 1 = bwd); true when the walk is
     // to be skipped (see Router2Cfg::stale_skip).
-    bool skip_expansion(int dir, int wire, float delay)
+    bool skip_expansion(ThreadContext &t, int dir, int wire, float delay)
     {
         switch (cfg.stale_skip) {
         case Router2Cfg::STALE_SKIP_EXPAND: {
-            float &expanded = expanded_delay[dir][wire];
+            float &expanded = visit_expanded(t, dir)[wire];
             if (expanded <= delay)
                 return true;
             expanded = delay;
             return false;
         }
-        case Router2Cfg::STALE_SKIP_POP: {
-            const auto &wd = flat_wires[wire];
-            return (dir ? wd.cost_bwd : wd.cost_fwd) < delay;
-        }
+        case Router2Cfg::STALE_SKIP_POP:
+            return visit_cost(t, dir, wire) < delay;
         default:
             return false;
         }
@@ -884,16 +961,16 @@ struct Router2
 
     void reset_wires(ThreadContext &t)
     {
-        const bool track_expanded = cfg.stale_skip == Router2Cfg::STALE_SKIP_EXPAND;
-        for (auto w : t.dirty_wires) {
-            flat_wires[w].pip_fwd = PipId();
-            flat_wires[w].pip_bwd = PipId();
-            flat_wires[w].cost_fwd = PerWireData::NOT_VISITED;
-            flat_wires[w].cost_bwd = PerWireData::NOT_VISITED;
-            if (track_expanded)
-                expanded_delay[0][w] = expanded_delay[1][w] = PerWireData::NOT_VISITED;
+        for (int d = 0; d < 2; d++) {
+            auto &exp = visit_expanded(t, d);
+            for (auto w : t.dirty_wires[d]) {
+                visit_pip(t, d, w) = PipId();
+                visit_cost(t, d, w) = PerWireData::NOT_VISITED;
+                if (track_expanded)
+                    exp[w] = PerWireData::NOT_VISITED;
+            }
+            t.dirty_wires[d].clear();
         }
-        t.dirty_wires.clear();
     }
 
     // These nets have very-high-fanout pips and special rules must be followed (only working backwards) to avoid
@@ -925,31 +1002,24 @@ struct Router2
     }
 
     // Functions for marking wires as visited, and checking if they have already been visited
-    void set_visited_fwd(ThreadContext &t, int wire, PipId pip, float cost)
+    void set_visited(ThreadContext &t, int dir, int wire, PipId pip, float cost)
     {
-        auto &wd = flat_wires.at(wire);
-        if (wd.cost_fwd == PerWireData::NOT_VISITED && wd.cost_bwd == PerWireData::NOT_VISITED)
-            t.dirty_wires.push_back(wire);
-        wd.pip_fwd = pip;
-        wd.cost_fwd = cost;
+        float &c = visit_cost(t, dir, wire);
+        if (c == PerWireData::NOT_VISITED)
+            t.dirty_wires[dir].push_back(wire);
+        visit_pip(t, dir, wire) = pip;
+        c = cost;
     }
-    void set_visited_bwd(ThreadContext &t, int wire, PipId pip, float cost)
-    {
-        auto &wd = flat_wires.at(wire);
-        if (wd.cost_fwd == PerWireData::NOT_VISITED && wd.cost_bwd == PerWireData::NOT_VISITED)
-            t.dirty_wires.push_back(wire);
-        wd.pip_bwd = pip;
-        wd.cost_bwd = cost;
-    }
+    void set_visited_fwd(ThreadContext &t, int wire, PipId pip, float cost) { set_visited(t, 0, wire, pip, cost); }
+    void set_visited_bwd(ThreadContext &t, int wire, PipId pip, float cost) { set_visited(t, 1, wire, pip, cost); }
 
-    bool was_visited_fwd(int wire, float cost)
+    bool was_visited(ThreadContext &t, int dir, int wire, float cost)
     {
-        return flat_wires.at(wire).cost_fwd != PerWireData::NOT_VISITED && flat_wires.at(wire).cost_fwd <= cost;
+        const float c = visit_cost(t, dir, wire);
+        return c != PerWireData::NOT_VISITED && c <= cost;
     }
-    bool was_visited_bwd(int wire, float cost)
-    {
-        return flat_wires.at(wire).cost_bwd != PerWireData::NOT_VISITED && flat_wires.at(wire).cost_bwd <= cost;
-    }
+    bool was_visited_fwd(ThreadContext &t, int wire, float cost) { return was_visited(t, 0, wire, cost); }
+    bool was_visited_bwd(ThreadContext &t, int wire, float cost) { return was_visited(t, 1, wire, cost); }
 
     float get_arc_crit(NetInfo *net, store_index<PortRef> i)
     {
@@ -962,6 +1032,27 @@ struct Router2
     {
         return timing_driven_ripup &&
                (tmg.get_setup_slack(CellPortKey(net->users.at(usr_idx))) < (2 * ctx->getDelayEpsilon()));
+    }
+
+    // route_arc's backtrace: bind_pip_internal, or for a speculative search (ThreadContext::spec_record) only its
+    // per-net part (the net's tree; specBatch is off when the arch has resource groups), logged for the commit.
+    void spec_bind(ThreadContext &t, PerNetData &nd, store_index<PortRef> i, int wire, PipId pip)
+    {
+        if (t.spec_record == nullptr) {
+            bind_pip_internal(nd, i, wire, pip);
+            return;
+        }
+        auto &wd = flat_wires.at(wire);
+        auto found = nd.wires.find(wd.w);
+        const bool fresh = found == nd.wires.end();
+        if (fresh) {
+            nd.wires.emplace(wd.w, std::make_pair(pip, 1));
+            t.spec_fresh.insert(wire);
+        } else {
+            NPNR_ASSERT(found->second.first == pip);
+            ++found->second.second;
+        }
+        t.spec_record->push_back(SpecBind{wire, fresh});
     }
 
     ArcRouteResult route_arc(ThreadContext &t, NetInfo *net, store_index<PortRef> i, size_t phys_pin, bool is_mt,
@@ -1086,13 +1177,13 @@ struct Router2
                     auto curr = t.fwd_queue.top();
                     t.fwd_queue.pop();
                     ++explored;
-                    if (was_visited_bwd(curr.wire, std::numeric_limits<float>::max())) {
+                    if (was_visited_bwd(t, curr.wire, std::numeric_limits<float>::max())) {
                         // Meet in the middle; done
                         midpoint_wire = curr.wire;
                         break;
                     }
                     auto &curr_data = flat_wires.at(curr.wire);
-                    const bool skip_walk = skip_expansion(0, curr.wire, curr.score.delay);
+                    const bool skip_walk = skip_expansion(t, 0, curr.wire, curr.score.delay);
                     for (PipId dh : ctx->getPipsDownhill(curr_data.w)) {
                         if (skip_walk)
                             break;
@@ -1105,10 +1196,12 @@ struct Router2
                         int next_idx = wire_to_idx.at(next);
                         WireScore next_score;
                         next_score.delay = curr.score.delay + cfg.get_base_cost(ctx, next, dh, crit_weight);
-                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight);
+                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight,
+                                                                               !t.spec_fresh.empty() &&
+                                                                                       t.spec_fresh.count(next_idx));
                         next_score.togo_cost =
                                 cfg.estimate_weight * get_togo_cost(net, i, next_idx, dst_wire, false, crit_weight);
-                        if (was_visited_fwd(next_idx, next_score.delay)) {
+                        if (was_visited_fwd(t, next_idx, next_score.delay)) {
                             // Don't expand the same node twice.
                             continue;
                         }
@@ -1157,7 +1250,7 @@ struct Router2
                             best_midpoint_cost = curr.score.cost;
                         }
                     } else {
-                        if (was_visited_fwd(curr.wire, std::numeric_limits<float>::max())) {
+                        if (was_visited_fwd(t, curr.wire, std::numeric_limits<float>::max())) {
                             // Meet in the middle; done
                             midpoint_wire = curr.wire;
                             break;
@@ -1169,7 +1262,7 @@ struct Router2
                     if (fnd_wire != nd.wires.end())
                         bound_pip = fnd_wire->second.first;
 
-                    const bool skip_walk = skip_expansion(1, curr.wire, curr.score.delay);
+                    const bool skip_walk = skip_expansion(t, 1, curr.wire, curr.score.delay);
                     for (PipId uh : ctx->getPipsUphill(curr_data.w)) {
                         if (skip_walk)
                             break;
@@ -1183,12 +1276,14 @@ struct Router2
                         int next_idx = wire_to_idx.at(next);
                         WireScore next_score;
                         next_score.delay = curr.score.delay + cfg.get_base_cost(ctx, next, uh, crit_weight);
-                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight);
+                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight,
+                                                                               !t.spec_fresh.empty() &&
+                                                                                       t.spec_fresh.count(next_idx));
                         next_score.togo_cost = const_mode
                                                        ? 0
                                                        : cfg.estimate_weight * get_togo_cost(net, i, next_idx, src_wire,
                                                                                              true, crit_weight);
-                        if (was_visited_bwd(next_idx, next_score.delay)) {
+                        if (was_visited_bwd(t, next_idx, next_score.delay)) {
                             // Don't expand the same node twice.
                             continue;
                         }
@@ -1223,11 +1318,11 @@ struct Router2
                 bind_pip_internal(nd, i, midpoint_wire, PipId());
             } else {
                 int cursor_bwd = midpoint_wire;
-                while (was_visited_fwd(cursor_bwd, std::numeric_limits<float>::max())) {
-                    PipId pip = flat_wires.at(cursor_bwd).pip_fwd;
+                while (was_visited_fwd(t, cursor_bwd, std::numeric_limits<float>::max())) {
+                    PipId pip = visit_pip(t, 0, cursor_bwd);
                     if (pip == PipId() && cursor_bwd != src_wire_idx)
                         break;
-                    bind_pip_internal(nd, i, cursor_bwd, pip);
+                    spec_bind(t, nd, i, cursor_bwd, pip);
                     if (ctx->debug && !is_mt) {
                         auto &wd = flat_wires.at(cursor_bwd);
                         ROUTE_LOG_DBG("      fwd wire: %s (curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
@@ -1260,7 +1355,7 @@ struct Router2
                         ROUTE_LOG_DBG("      ext wire: %s (curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
                                       wd.curr_cong - 1, wd.hist_cong_cost, bound.second);
                     }
-                    bind_pip_internal(nd, i, cursor_bwd, pip);
+                    spec_bind(t, nd, i, cursor_bwd, pip);
                     if (pip == PipId())
                         break;
                     cursor_bwd = wire_to_idx.at(ctx->getPipSrcWire(pip));
@@ -1270,8 +1365,8 @@ struct Router2
             }
 
             int cursor_fwd = midpoint_wire;
-            while (was_visited_bwd(cursor_fwd, std::numeric_limits<float>::max())) {
-                PipId pip = flat_wires.at(cursor_fwd).pip_bwd;
+            while (was_visited_bwd(t, cursor_fwd, std::numeric_limits<float>::max())) {
+                PipId pip = visit_pip(t, 1, cursor_fwd);
                 if (pip == PipId()) {
                     break;
                 }
@@ -1286,7 +1381,7 @@ struct Router2
                 }
 
                 cursor_fwd = wire_to_idx.at(ctx->getPipDstWire(pip));
-                bind_pip_internal(nd, i, cursor_fwd, pip);
+                spec_bind(t, nd, i, cursor_fwd, pip);
                 if (ctx->debug && !is_mt) {
                     auto &wd = flat_wires.at(cursor_fwd);
                     ROUTE_LOG_DBG("      bwd wire: %s (curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
@@ -2127,6 +2222,329 @@ struct Router2
     // Persistent worker contexts (queues keep their storage between iterations).
     std::vector<std::unique_ptr<ThreadContext>> part_workers;
 
+    // ---- router2/specBatch: deterministic batched speculative routing ----
+    // A bin's nets (the serial root bin; with router2/specMt also each thread bin, inside its region) are routed
+    // in batches of up to specBatch nets.  A batch is (1) ripped up in order, (2) searched concurrently, every
+    // search against the same frozen congestion state: a search binds its route into its own net's tree only and
+    // logs the binds, (3) committed in order: the logged wires that entered the tree get their curr_cong
+    // increment.  A net is not committed but rolled back and moved to the next batch if an earlier commit of the
+    // batch bound one of its wires or one of its kept arcs is no longer legal; a net whose search failed is
+    // rolled back and routed normally in its commit slot.  Membership, order and per-net seeds depend only on the
+    // bin's queue and the routing state, never on the thread count, so results are deterministic and independent
+    // of --threads.  The difference from the serial order: a batch's nets do not see each other's new routes
+    // (they do see each other's rip-ups).  0 or 1 = off (historical loops, bit-identical).
+    struct SpecCounters
+    {
+        int64_t batches = 0, nets = 0, committed = 0, conflicts = 0, kept_broken = 0, failed = 0, serial = 0,
+                carried = 0;
+        double search_wall = 0, commit_wall = 0, search_busy = 0, serial_wall = 0;
+        void add(const SpecCounters &o)
+        {
+            batches += o.batches, nets += o.nets, committed += o.committed, conflicts += o.conflicts;
+            kept_broken += o.kept_broken, failed += o.failed, serial += o.serial, carried += o.carried;
+            search_wall += o.search_wall, commit_wall += o.commit_wall, search_busy += o.search_busy;
+            serial_wall += o.serial_wall;
+        }
+    };
+    SpecCounters spec_ctr[2]; // [0] thread bins, [1] root bin; per do_route
+    std::mutex spec_mtx;      // spec_ctr[0], spec_pool
+    // Idle extra worker contexts, each with a private VisitState.  At most --threads - 1 are ever made (memory:
+    // one VisitState is 24 B per wire); a batch uses as many as are free, which changes only its speed.
+    std::vector<std::unique_ptr<ThreadContext>> spec_pool;
+    std::vector<std::unique_ptr<VisitState>> spec_vis;
+    int spec_pool_made = 0;
+
+    // How many arcs route_net would re-route (read-only); fills it.arcs (in route_net's order) and it.kept.
+    // -1: a net that never goes into a batch (undriven, constant, routed without a box, or an arch with resource
+    // groups, whose bind state is not per net).
+    int spec_prepare(ThreadContext &bt, NetInfo *net, SpecItem &it, bool is_mt)
+    {
+        it = SpecItem();
+        it.net = net;
+#ifdef ARCH_ECP5
+        if (net->is_global)
+            return -1;
+#endif
+        if (net->driver.cell == nullptr || is_dedi_const_net(net) || !flat_resources.empty())
+            return -1;
+        auto &nd = nets.at(net->udata);
+        if (nd.bb_useless)
+            return -1;
+        bool failed_slack = false;
+        for (auto usr : net->users.enumerate())
+            failed_slack |= arc_failed_slack(net, usr.index);
+        for (auto usr : net->users.enumerate()) {
+            auto &ad = nd.arcs.at(usr.index.idx());
+            for (size_t j = 0; j < ad.size(); j++) {
+                const bool keep = arc_is_locked_to_source(net, usr.index, j) ||
+                                  (!failed_slack && check_arc_routing(net, usr.index, j, is_mt ? &bt : nullptr));
+                if (keep)
+                    it.kept.emplace_back(usr.index, j);
+                else
+                    it.arcs.emplace_back(usr.index, j);
+            }
+        }
+        if (it.arcs.size() > 1) { // route_net's order: most critical first (stable)
+            std::vector<std::pair<float, std::pair<store_index<PortRef>, size_t>>> c;
+            for (auto &a : it.arcs)
+                c.emplace_back(get_arc_crit(net, a.first), a);
+            std::stable_sort(c.begin(), c.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            for (size_t k = 0; k < c.size(); k++)
+                it.arcs[k] = c[k].second;
+        }
+        return int(it.arcs.size());
+    }
+
+    // Undo a search's binds to its net's tree (newest first) and mark its arcs unrouted again.
+    void spec_rollback(SpecItem &it)
+    {
+        auto &nd = nets.at(it.net->udata);
+        for (auto b = it.binds.rbegin(); b != it.binds.rend(); ++b) {
+            WireId w = flat_wires.at(b->wire).w;
+            if (b->fresh)
+                nd.wires.erase(w);
+            else
+                --nd.wires.at(w).second;
+        }
+        it.binds.clear();
+        for (auto &a : it.arcs)
+            nd.arcs.at(a.first.idx()).at(a.second).routed = false;
+    }
+
+    // Phase 2 for one item, on worker context t (any worker: the result does not depend on which).
+    void spec_search(ThreadContext &t, SpecItem &it, uint64_t seed, bool is_mt)
+    {
+        NetInfo *net = it.net;
+        auto t0 = std::chrono::steady_clock::now();
+        t.processed_sinks.clear();
+        t.wire_by_loc.clear();
+        t.in_wire_by_loc.clear();
+        t.spec_fresh.clear();
+        for (auto &k : it.kept)
+            update_wire_by_loc(t, net, k.first, k.second, is_mt);
+        t.rng.rngseed(seed ^ ((uint64_t(net->udata) + 1) * 0x9E3779B97F4A7C15ULL));
+        it.binds.clear();
+        it.ok = true;
+        t.spec_record = &it.binds;
+        try {
+            for (auto &a : it.arcs)
+                if (route_arc(t, net, a.first, a.second, is_mt, true) != ARC_SUCCESS) {
+                    it.ok = false;
+                    break;
+                }
+        } catch (...) {
+            // e.g. log_error for a missing wire: the normal route in the commit slot reports it properly
+            reset_wires(t);
+            it.ok = false;
+        }
+        t.spec_record = nullptr;
+        t.spec_fresh.clear();
+        if (!it.ok)
+            spec_rollback(it);
+        it.us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    // One batch: rip up, search, commit.  Nets to retry in the next batch are appended to carry.
+    void spec_run_batch(ThreadContext &bt, std::vector<SpecItem> &items, bool is_mt, SpecCounters &ctr,
+                        const std::function<void(NetInfo *)> &on_fail, std::vector<NetInfo *> &carry)
+    {
+        if (items.empty())
+            return;
+        const size_t carry0 = carry.size();
+        ctr.batches++;
+        ctr.nets += int64_t(items.size());
+        const uint64_t seed = bt.rng.rng64();
+        // (1) rip up, in order
+        for (auto &it : items)
+            for (auto &a : it.arcs)
+                ripup_arc(it.net, a.first, a.second, is_mt ? &bt : nullptr);
+        // (2) search concurrently against the frozen state.  Worker 0 is the bin's own context (PerWireData's
+        // visit fields; nothing else searches its region meanwhile), the others come from spec_pool.
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<ThreadContext *> W{&bt};
+        std::vector<std::unique_ptr<ThreadContext>> extra;
+        const int want = std::min<int>(cfg.partition_threads, int(items.size())) - 1;
+        if (want > 0) { // --threads 1: the bin's own context searches every item, no pool involved
+            std::lock_guard<std::mutex> lk(spec_mtx);
+            while (int(extra.size()) < want) {
+                if (spec_pool.empty()) {
+                    if (spec_pool_made >= cfg.partition_threads - 1)
+                        break;
+                    spec_pool_made++;
+                    spec_pool.emplace_back(std::make_unique<ThreadContext>());
+                    spec_vis.emplace_back(std::make_unique<VisitState>());
+                    spec_vis.back()->init(flat_wires.size(), track_expanded);
+                    spec_pool.back()->vs = spec_vis.back().get();
+                }
+                extra.push_back(std::move(spec_pool.back()));
+                spec_pool.pop_back();
+            }
+        }
+        for (auto &e : extra) {
+            set_thread_box(*e, bt.bb);
+            W.push_back(e.get());
+        }
+        const DeterministicRNG saved_rng = bt.rng;
+        std::atomic<int> next{0};
+        auto work = [&](int w) {
+            for (int k; (k = next.fetch_add(1)) < int(items.size());)
+                spec_search(*W.at(w), items.at(k), seed, is_mt);
+        };
+        if (W.size() == 1) {
+            work(0);
+        } else {
+            std::vector<std::thread> thr;
+            for (int w = 1; w < int(W.size()); w++)
+                thr.emplace_back(work, w);
+            work(0);
+            for (auto &th : thr)
+                th.join();
+        }
+        bt.rng = saved_rng;
+        if (!extra.empty()) {
+            std::lock_guard<std::mutex> lk(spec_mtx);
+            for (auto &e : extra)
+                spec_pool.push_back(std::move(e));
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        ctr.search_wall += std::chrono::duration<double>(t1 - t0).count();
+        for (auto &it : items)
+            ctr.search_busy += it.us * 1e-6;
+        // (3) commit in order
+        pool<int> committed;
+        for (auto &it : items) {
+            auto &nd = nets.at(it.net->udata);
+            if (!it.ok) {
+                ctr.failed++;
+                if (!route_net(bt, it.net, is_mt))
+                    on_fail(it.net);
+                for (auto &w : nd.wires)
+                    committed.insert(wire_to_idx.at(w.first));
+                continue;
+            }
+            bool conflict = false, broken = false;
+            for (auto &b : it.binds)
+                if (committed.count(b.wire)) {
+                    conflict = true;
+                    break;
+                }
+            // Apply the net's curr_cong increments before checking its kept arcs: a kept arc can share wires
+            // with a re-routed arc of the same net (e.g. the same physical sink), whose rip-up took them out of
+            // the tree and whose new route put them back as fresh binds; route_net checks such an arc against
+            // its own new route too.  Undone if the net is not committed.
+            auto apply = [&](int d) {
+                for (auto &b : it.binds)
+                    if (b.fresh) {
+                        auto &wd = flat_wires[b.wire];
+                        // a thread bin's searches stay inside its region (route_arc's region test), so do its commits
+                        NPNR_ASSERT(!is_mt || thread_test_wire(bt, wd));
+                        wd.curr_cong += d;
+                    }
+            };
+            if (!conflict) {
+                apply(+1);
+                for (auto &k : it.kept)
+                    if (!arc_is_locked_to_source(it.net, k.first, k.second) &&
+                        !check_arc_routing(it.net, k.first, k.second, is_mt ? &bt : nullptr)) {
+                        broken = true;
+                        break;
+                    }
+                if (broken)
+                    apply(-1);
+            }
+            if (conflict || broken) {
+                ctr.conflicts += conflict;
+                ctr.kept_broken += broken;
+                spec_rollback(it);
+                if (committed.empty()) {
+                    // Nothing committed before it in this batch, so carrying it could repeat forever: route it
+                    // normally in its slot instead
+                    ctr.serial++;
+                    if (!route_net(bt, it.net, is_mt))
+                        on_fail(it.net);
+                    for (auto &w : nd.wires)
+                        committed.insert(wire_to_idx.at(w.first));
+                    continue;
+                }
+                ctr.carried++;
+                carry.push_back(it.net);
+                continue;
+            }
+            for (auto &b : it.binds)
+                committed.insert(b.wire);
+            ctr.committed++;
+        }
+        ctr.commit_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        // Progress: a net is carried only after something was committed or routed before it in this batch
+        NPNR_ASSERT(int64_t(items.size()) > int64_t(carry.size() - carry0));
+        items.clear();
+    }
+
+    // A bin's net loop with router2/specBatch > 1.  Nets that cannot go into a batch are routed first, in queue
+    // order (interleaving them would cut a batch at each one: batches then average ~3 nets); then the others, in
+    // queue order, in batches of specBatch, carried-over nets first.  on_fail: a net route_net reports as failed
+    // (thread bins).
+    void spec_route_list(ThreadContext &bt, const std::vector<NetInfo *> &list, bool is_mt,
+                         const std::function<void(NetInfo *)> &on_fail)
+    {
+        SpecCounters ctr;
+        std::vector<NetInfo *> batchable, carry, members;
+        std::vector<SpecItem> items;
+        SpecItem it;
+        dict<int, int> carries; // net udata -> times carried; after 2 the net is routed on its own
+        auto serial = [&](NetInfo *net) {
+            ctr.serial++;
+            auto s0 = std::chrono::steady_clock::now();
+            if (!route_net(bt, net, is_mt))
+                on_fail(net);
+            ctr.serial_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count();
+        };
+        for (auto *net : list) {
+            if (spec_prepare(bt, net, it, is_mt) >= 1)
+                batchable.push_back(net);
+            else
+                serial(net);
+        }
+        size_t pos = 0;
+        while (pos < batchable.size() || !carry.empty()) {
+            members.swap(carry);
+            carry.clear();
+            while (int(members.size()) < cfg.spec_batch && pos < batchable.size())
+                members.push_back(batchable[pos++]);
+            // Decide again: the state has moved on since the first pass
+            for (auto *net : members) {
+                if (carries.count(net->udata) && carries.at(net->udata) >= 2)
+                    serial(net);
+                else if (spec_prepare(bt, net, it, is_mt) >= 1)
+                    items.push_back(std::move(it));
+                else
+                    serial(net);
+            }
+            members.clear();
+            spec_run_batch(bt, items, is_mt, ctr, on_fail, carry);
+            for (auto *net : carry)
+                ++carries[net->udata];
+        }
+        std::lock_guard<std::mutex> lk(spec_mtx);
+        spec_ctr[is_mt ? 0 : 1].add(ctr);
+    }
+
+    void spec_log()
+    {
+        for (int r = 0; r < 2; r++) {
+            const auto &c = spec_ctr[r];
+            if (c.nets == 0 && c.serial == 0)
+                continue;
+            log_info("    spec[%s]: batch=%d batches=%lld nets=%lld committed=%lld conflicts=%lld kept_broken=%lld "
+                     "carried=%lld failed=%lld serial=%lld | search wall %.2fs busy %.2fs (%.2fx) commit %.2fs "
+                     "serial %.2fs\n",
+                     r ? "root" : "bins", cfg.spec_batch, (long long)c.batches, (long long)c.nets,
+                     (long long)c.committed, (long long)c.conflicts, (long long)c.kept_broken, (long long)c.carried,
+                     (long long)c.failed, (long long)c.serial, c.search_wall, c.search_busy,
+                     c.search_wall > 0 ? c.search_busy / c.search_wall : 0.0, c.commit_wall, c.serial_wall);
+        }
+    }
+
     void do_route()
     {
         // Don't multithread if fewer than 200 nets (heuristic)
@@ -2140,6 +2558,7 @@ struct Router2
             }
             return;
         }
+        spec_ctr[0] = spec_ctr[1] = SpecCounters();
         const bool legacy = part_legacy_now();
         const PartTree &T = legacy ? part_tree_legacy : part_tree;
         const int NB = int(T.bins.size());
@@ -2256,9 +2675,12 @@ struct Router2
             auto t0 = std::chrono::steady_clock::now();
             set_thread_box(t, T.bins[b].reg);
             t.rng = runs[b].rng;
-            for (auto n : runs[b].nets)
-                if (!route_net(t, n, bin_is_mt))
-                    runs[b].failed.push_back(n);
+            if (cfg.spec_batch > 1 && cfg.spec_mt)
+                spec_route_list(t, runs[b].nets, bin_is_mt, [&](NetInfo *n) { runs[b].failed.push_back(n); });
+            else
+                for (auto n : runs[b].nets)
+                    if (!route_net(t, n, bin_is_mt))
+                        runs[b].failed.push_back(n);
             runs[b].rng = t.rng;
             std::swap(runs[b].oob_wires, t.oob_unbind_wires);
             std::swap(runs[b].oob_values, t.oob_unbind_values);
@@ -2346,8 +2768,12 @@ struct Router2
         st.rng = runs[T.root_bin].rng;
         set_thread_box(st, BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()));
         auto ph_t0 = std::chrono::steady_clock::now();
-        for (auto st_net : runs[T.root_bin].nets)
-            route_net(st, st_net, false);
+        if (cfg.spec_batch > 1) {
+            spec_route_list(st, runs[T.root_bin].nets, false, [](NetInfo *) {});
+            spec_log();
+        } else
+            for (auto st_net : runs[T.root_bin].nets)
+                route_net(st, st_net, false);
         part_ctr.root_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - ph_t0).count();
         // Failed nets, in canonical bin order, then promoted (S1)
         ph_t0 = std::chrono::steady_clock::now();
@@ -3173,6 +3599,8 @@ Router2Cfg::Router2Cfg(Context *ctx)
         else
             log_error("router2/staleSkip: '%s' is not off, expand or pop\n", ss.c_str());
     }
+    spec_batch = ctx->setting<int>("router2/specBatch", 0);
+    spec_mt = ctx->setting<bool>("router2/specMt", false);
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
     smooth_weight = ctx->setting<float>("router2/smoothWeight", 1.0f);

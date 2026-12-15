@@ -421,6 +421,11 @@ po::options_description CommandHandler::getGeneralOptions()
                           "off, expand (default; skip re-walking a wire already expanded at a lower delay; same "
                           "result) or pop (skip any queue entry whose wire was since reached at a lower delay; "
                           "changes the search order)");
+    general.add_options()("router2-spec-batch", po::value<int>(),
+                          "route router2's serial bin in batches of up to N nets, searched in parallel against a "
+                          "frozen state and committed in order (deterministic, independent of --threads; changes "
+                          "results; default 0 = off)");
+    general.add_options()("router2-spec-mt", "with --router2-spec-batch, also batch inside router2's thread bins");
     general.add_options()("router2-smooth-iters", po::value<int>(),
                           "post-routing congestion smoothing rounds (0 = off, the default)");
     general.add_options()("router2-smooth-weight", po::value<float>(),
@@ -610,6 +615,10 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("router2/currCongWeightMult")] = std::to_string(vm["router2-cong-mult"].as<float>());
     if (vm.count("router2-stale-skip"))
         ctx->settings[ctx->id("router2/staleSkip")] = vm["router2-stale-skip"].as<std::string>();
+    if (vm.count("router2-spec-batch"))
+        ctx->settings[ctx->id("router2/specBatch")] = vm["router2-spec-batch"].as<int>();
+    if (vm.count("router2-spec-mt"))
+        ctx->settings[ctx->id("router2/specMt")] = true;
     if (vm.count("router2-smooth-iters"))
         ctx->settings[ctx->id("router2/smoothIters")] = vm["router2-smooth-iters"].as<int>();
     if (vm.count("router2-smooth-weight"))
