@@ -417,6 +417,10 @@ po::options_description CommandHandler::getGeneralOptions()
     general.add_options()("router2-cong-mult", po::value<float>(),
                           "how much the present-congestion weight grows per router iteration "
                           "(default 2.0; smaller converges more slowly but stops large designs diverging)");
+    general.add_options()("router2-stale-skip", po::value<std::string>(),
+                          "off, expand (default; skip re-walking a wire already expanded at a lower delay; same "
+                          "result) or pop (skip any queue entry whose wire was since reached at a lower delay; "
+                          "changes the search order)");
     general.add_options()("router2-smooth-iters", po::value<int>(),
                           "post-routing congestion smoothing rounds (0 = off, the default)");
     general.add_options()("router2-smooth-weight", po::value<float>(),
@@ -594,6 +598,8 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("router2/bbBudgetMax")] = vm["router2-bb-budget-max"].as<int>();
     if (vm.count("router2-cong-mult"))
         ctx->settings[ctx->id("router2/currCongWeightMult")] = std::to_string(vm["router2-cong-mult"].as<float>());
+    if (vm.count("router2-stale-skip"))
+        ctx->settings[ctx->id("router2/staleSkip")] = vm["router2-stale-skip"].as<std::string>();
     if (vm.count("router2-smooth-iters"))
         ctx->settings[ctx->id("router2/smoothIters")] = vm["router2-smooth-iters"].as<int>();
     if (vm.count("router2-smooth-weight"))
