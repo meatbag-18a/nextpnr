@@ -2306,6 +2306,11 @@ void XilinxImpl::find_source_sink_locs()
             }
         }
     }
+    loc_tile_flags.assign(ctx->chip_info->tile_insts.size(), 0);
+    for (auto &e : source_locs)
+        loc_tile_flags.at(e.first.tile) |= 1;
+    for (auto &e : sink_locs)
+        loc_tile_flags.at(e.first.tile) |= 2;
 }
 
 delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
@@ -2314,10 +2319,10 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
     tile_xy(ctx->chip_info, src.tile, sx, sy);
     tile_xy(ctx->chip_info, dst.tile, dx, dy);
     auto src_type = ctx->getWireType(src);
-    auto fnd_src = source_locs.find(src);
-    if (fnd_src != source_locs.end()) {
-        sx = fnd_src->second.x;
-        sy = fnd_src->second.y;
+    const Loc *fnd_src = source_loc(src);
+    if (fnd_src != nullptr) {
+        sx = fnd_src->x;
+        sy = fnd_src->y;
     } else {
         if (src_type.in(id_DOUBLE, id_BENTQUAD, id_HQUAD, id_VQUAD)) {
             for (auto pip : ctx->getPipsDownhill(src)) {
@@ -2326,10 +2331,10 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
             }
         }
     }
-    auto fnd_snk = sink_locs.find(dst);
-    if (fnd_snk != sink_locs.end()) {
-        dx = fnd_snk->second.x;
-        dy = fnd_snk->second.y;
+    const Loc *fnd_snk = sink_loc(dst);
+    if (fnd_snk != nullptr) {
+        dx = fnd_snk->x;
+        dy = fnd_snk->y;
     } else {
         auto dst_type = ctx->getWireType(dst);
         if (dst_type.in(id_DOUBLE, id_BENTQUAD, id_HQUAD, id_VQUAD)) {
@@ -2355,7 +2360,7 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
                20 * std::max(dist_y - 6, 0) + 300;
         base = (base * 3) / 2; // xc7
     }
-    if (fnd_snk != sink_locs.end())
+    if (fnd_snk != nullptr)
         base += 1000;
     bool same_tile = dx == sx && dy == sy;
     if (src_type == id_NODE_PINFEED && same_tile)

@@ -348,6 +348,28 @@ struct XilinxImpl : HimbaechelAPI
 
     // Improved delay predictions where sites are located far from their associated interconnect
     dict<WireId, Loc> source_locs, sink_locs;
+    // Per tile: bit 0 = some wire of the tile is in source_locs, bit 1 = in sink_locs.  Lets estimateDelay skip
+    // the lookup for the (nearly all) routing wires that cannot be there.  Rebuilt by find_source_sink_locs; empty
+    // before it has run, in which case every lookup is made.
+    std::vector<uint8_t> loc_tile_flags;
+    bool may_have_loc(WireId w, uint8_t bit) const
+    {
+        return loc_tile_flags.empty() || (loc_tile_flags[w.tile] & bit);
+    }
+    Loc const *source_loc(WireId w) const
+    {
+        if (!may_have_loc(w, 1))
+            return nullptr;
+        auto fnd = source_locs.find(w);
+        return fnd == source_locs.end() ? nullptr : &fnd->second;
+    }
+    Loc const *sink_loc(WireId w) const
+    {
+        if (!may_have_loc(w, 2))
+            return nullptr;
+        auto fnd = sink_locs.find(w);
+        return fnd == sink_locs.end() ? nullptr : &fnd->second;
+    }
     bool is_general_routing(WireId wire) const;
     void find_source_sink_locs();
 
