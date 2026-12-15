@@ -223,7 +223,55 @@ struct Router2
         }
     }
 
+#ifdef ARCH_HIMBAECHEL
+    // WireId -> flat_wires index as a flat table: for each tile, one slot per wire index up to the tile's largest
+    // routed (root) wire, so a lookup is two loads instead of a hash and a chain walk.  A wire with no slot throws,
+    // exactly like the dict it replaces.
+    struct FlatWireIndex
+    {
+        std::vector<uint32_t> tile_start; // slots of tile t: [tile_start[t], tile_start[t + 1])
+        std::vector<int32_t> slots;       // flat_wires index, -1 for a wire the router does not know
+        size_t n_wires = 0;               // wires mapped (as dict::size() reported)
+        size_t size() const { return n_wires; }
+
+        int at(WireId w) const
+        {
+            if (w.tile >= 0 && size_t(w.tile) + 1 < tile_start.size() && w.index >= 0) {
+                uint32_t slot = tile_start[w.tile] + uint32_t(w.index);
+                if (slot < tile_start[w.tile + 1] && slots[slot] >= 0)
+                    return slots[slot];
+            }
+            throw std::out_of_range("wire_to_idx::at()");
+        }
+        template <typename T> void build(const std::vector<T> &wires)
+        {
+            int n_tiles = 0;
+            for (auto &wd : wires)
+                n_tiles = std::max(n_tiles, wd.w.tile + 1);
+            std::vector<uint32_t> len(n_tiles, 0);
+            for (auto &wd : wires)
+                len[wd.w.tile] = std::max(len[wd.w.tile], uint32_t(wd.w.index) + 1);
+            tile_start.assign(n_tiles + 1, 0);
+            uint64_t total = 0;
+            for (int t = 0; t < n_tiles; t++) {
+                tile_start[t] = uint32_t(total);
+                total += len[t];
+            }
+            NPNR_ASSERT(total < std::numeric_limits<uint32_t>::max());
+            tile_start[n_tiles] = uint32_t(total);
+            slots.assign(total, -1);
+            for (size_t i = 0; i < wires.size(); i++) {
+                int32_t &slot = slots[tile_start[wires[i].w.tile] + wires[i].w.index];
+                NPNR_ASSERT(slot == -1); // each wire once
+                slot = int32_t(i);
+            }
+            n_wires = wires.size();
+        }
+    };
+    FlatWireIndex wire_to_idx;
+#else
     dict<WireId, int> wire_to_idx;
+#endif
     std::vector<PerWireData> flat_wires;
 
     PerWireData &wire_data(WireId w) { return flat_wires[wire_to_idx.at(w)]; }
@@ -260,9 +308,17 @@ struct Router2
             pwd.x = (wire_loc.x0 + wire_loc.x1) / 2;
             pwd.y = (wire_loc.y0 + wire_loc.y1) / 2;
 
+#ifndef ARCH_HIMBAECHEL
             wire_to_idx[wire] = int(flat_wires.size());
+#endif
             flat_wires.push_back(pwd);
         }
+#ifdef ARCH_HIMBAECHEL
+        wire_to_idx.build(flat_wires);
+        log_info("    router2: %zu wires, %zu wire index slots (%.1f MB)\n", flat_wires.size(),
+                 wire_to_idx.slots.size(),
+                 (wire_to_idx.slots.size() * 4.0 + wire_to_idx.tile_start.size() * 4.0) / (1024 * 1024));
+#endif
 
         for (auto &net_pair : ctx->nets) {
             auto *net = net_pair.second.get();
