@@ -196,6 +196,14 @@ void Arch::init_tiles()
             tile_name2idx[name] = tile;
         }
     }
+    uint64_t total_pips = 0;
+    pip_bit_base.resize(chip_info->tile_insts.ssize());
+    for (int tile = 0; tile < chip_info->tile_insts.ssize(); tile++) {
+        pip_bit_base[tile] = uint32_t(total_pips);
+        total_pips += chip_tile_info(chip_info, tile).pips.ssize();
+    }
+    NPNR_ASSERT(total_pips < (uint64_t(1) << 32));
+    pip_bound_bits.assign((total_pips + 63) / 64, 0);
 }
 
 void Arch::late_init()

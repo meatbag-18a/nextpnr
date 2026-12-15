@@ -586,7 +586,17 @@ struct Arch : BaseArch<ArchRanges>
                 load_cap[getPipSrcWire(pip)] -= pip_tmg->in_cap.slow_max;
         }
         uarch->notifyWireChange(wire, nullptr);
+        // BaseArch::unbindWire also releases the wire's driving pip
+        PipId pip;
+        NetInfo *net = getBoundWireNet(wire);
+        if (net != nullptr) {
+            auto it = net->wires.find(wire);
+            if (it != net->wires.end())
+                pip = it->second.pip;
+        }
         BaseArch::unbindWire(wire);
+        if (pip != PipId())
+            set_pip_bound_bit(pip, false);
     }
 
     // -------------------------------------------------
@@ -653,14 +663,23 @@ struct Arch : BaseArch<ArchRanges>
     {
         if (!uarch->checkPipAvail(pip))
             return false;
-        return BaseArch::checkPipAvail(pip);
+        return getBoundPipNet(pip) == nullptr;
     }
 
     bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override
     {
         if (!uarch->checkPipAvailForNet(pip, net))
             return false;
-        return BaseArch::checkPipAvailForNet(pip, net);
+        NetInfo *bound_net = getBoundPipNet(pip);
+        return bound_net == nullptr || bound_net == net;
+    }
+    // The router asks this for every pip it explores, and almost no pip is bound: a bit per pip says whether
+    // base_pip2net can hold a net for it, so the hash lookup is only made for bound pips.
+    NetInfo *getBoundPipNet(PipId pip) const override
+    {
+        if (!pip_maybe_bound(pip))
+            return nullptr;
+        return BaseArch::getBoundPipNet(pip);
     }
     void bindPip(PipId pip, NetInfo *net, PlaceStrength strength) override
     {
@@ -677,6 +696,7 @@ struct Arch : BaseArch<ArchRanges>
         }
         uarch->notifyPipChange(pip, net);
         BaseArch::bindPip(pip, net, strength);
+        set_pip_bound_bit(pip, true);
     }
     void unbindPip(PipId pip) override
     {
@@ -689,6 +709,7 @@ struct Arch : BaseArch<ArchRanges>
         }
         uarch->notifyPipChange(pip, nullptr);
         BaseArch::unbindPip(pip);
+        set_pip_bound_bit(pip, false);
     }
     bool isPipInverting(PipId pip) const override { return uarch->isPipInverting(pip); }
 
@@ -924,6 +945,22 @@ struct Arch : BaseArch<ArchRanges>
 
     // -------------------------------------------------
     void init_tiles();
+    // One bit per pip (pip_bit_base[tile] + pip.index): set while the pip is bound in base_pip2net
+    std::vector<uint32_t> pip_bit_base;
+    std::vector<uint64_t> pip_bound_bits;
+    bool pip_maybe_bound(PipId pip) const
+    {
+        uint32_t i = pip_bit_base[pip.tile] + uint32_t(pip.index);
+        return (pip_bound_bits[i >> 6] >> (i & 63)) & 1;
+    }
+    void set_pip_bound_bit(PipId pip, bool bound)
+    {
+        uint32_t i = pip_bit_base[pip.tile] + uint32_t(pip.index);
+        if (bound)
+            pip_bound_bits[i >> 6] |= uint64_t(1) << (i & 63);
+        else
+            pip_bound_bits[i >> 6] &= ~(uint64_t(1) << (i & 63));
+    }
     void set_fast_pip_delays(bool fast_mode);
     std::vector<IdString> tile_name;
     dict<IdString, int> tile_name2idx;
