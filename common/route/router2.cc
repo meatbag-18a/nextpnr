@@ -356,6 +356,11 @@ struct Router2
         // Used to add existing routing to the heap
         pool<WireId> in_wire_by_loc;
         dict<std::pair<int, int>, pool<WireId>> wire_by_loc;
+
+        // Multi-threaded phases only: the shared-state updates this thread may not make itself because the wire
+        // lies outside its box (another thread of the same phase owns it).  See apply_oob_unbinds().
+        std::vector<int> oob_unbind_wires;                      // curr_cong decrements, applied after the join
+        std::vector<std::pair<GroupId, int>> oob_unbind_values; // resource value_count decrements, likewise
     };
 
     bool thread_test_wire(ThreadContext &t, PerWireData &w)
@@ -430,16 +435,23 @@ struct Router2
         }
     }
 
-    void unbind_pip_internal(PerNetData &net, store_index<PortRef> user, WireId wire)
+    // mt: the calling thread's context in a multi-threaded phase, nullptr otherwise.  The net-local data is
+    // updated at once; the shared per-wire/per-resource counts of a wire outside mt->bb are owned by another
+    // thread of the phase, so their decrements are queued in mt and applied by apply_oob_unbinds().
+    void unbind_pip_internal(PerNetData &net, store_index<PortRef> user, WireId wire, ThreadContext *mt = nullptr)
     {
         auto &wd = wire_data(wire);
         auto &wire_found = net.wires.at(wd.w);
         auto pip = wire_found.first;
+        const bool defer = mt != nullptr && !thread_test_wire(*mt, wd);
 
         --wire_found.second;
         if (wire_found.second == 0) {
             // No remaining arcs of this net bound to this wire
-            --wd.curr_cong;
+            if (defer)
+                mt->oob_unbind_wires.push_back(int(&wd - flat_wires.data()));
+            else
+                --wd.curr_cong;
             net.wires.erase(wd.w);
         }
 
@@ -455,16 +467,39 @@ struct Router2
         auto resource_found = net.resources.at(resource_key);
 
         --resource_found.count;
-        --rd.value_count.at(resource_value);
         if (resource_found.count == 0) {
             net.resources.erase(resource_key);
         }
+        if (defer)
+            mt->oob_unbind_values.emplace_back(resource_key, resource_value);
+        else
+            unbind_resource_value(rd, resource_value);
+    }
+
+    void unbind_resource_value(PerResourceData &rd, int resource_value)
+    {
+        --rd.value_count.at(resource_value);
         if (rd.value_count.at(resource_value) == 0) {
             rd.value_count.erase(resource_value);
         }
     }
 
-    void ripup_arc(NetInfo *net, store_index<PortRef> user, size_t phys_pin)
+    // After the threads of a multi-threaded phase have joined: apply the shared-state decrements they deferred
+    // (unbind_pip_internal).  Decrements commute, so the result does not depend on the order or the scheduling.
+    void apply_oob_unbinds(std::vector<ThreadContext> &tcs, int from, int to)
+    {
+        for (int i = from; i < to; i++) {
+            auto &t = tcs.at(i);
+            for (int w : t.oob_unbind_wires)
+                --flat_wires.at(w).curr_cong;
+            for (auto &rv : t.oob_unbind_values)
+                unbind_resource_value(resource_data(rv.first), rv.second);
+            t.oob_unbind_wires.clear();
+            t.oob_unbind_values.clear();
+        }
+    }
+
+    void ripup_arc(NetInfo *net, store_index<PortRef> user, size_t phys_pin, ThreadContext *mt = nullptr)
     {
         auto &nd = nets.at(net->udata);
         auto &ad = nd.arcs.at(user.idx()).at(phys_pin);
@@ -475,7 +510,7 @@ struct Router2
         while (cursor != src &&
                (net->constant_value == IdString() || ctx->getWireConstantValue(cursor) != net->constant_value)) {
             PipId pip = nd.wires.at(cursor).first;
-            unbind_pip_internal(nd, user, cursor);
+            unbind_pip_internal(nd, user, cursor, mt);
             cursor = ctx->getPipSrcWire(pip);
         }
         ad.routed = false;
@@ -549,7 +584,10 @@ struct Router2
         return (ctx->getDelayNS(est_delay) / (1 + source_uses * crit_weight)) + cfg.ipin_cost_adder;
     }
 
-    bool check_arc_routing(NetInfo *net, store_index<PortRef> usr, size_t phys_pin)
+    // mt: as for unbind_pip_internal.  The curr_cong of a wire outside mt->bb belongs to another thread of the
+    // phase, so an arc whose route reaches one is reported as not legally routed (it is ripped up and rerouted
+    // inside the box) rather than reading that wire.
+    bool check_arc_routing(NetInfo *net, store_index<PortRef> usr, size_t phys_pin, ThreadContext *mt = nullptr)
     {
         auto &nd = nets.at(net->udata);
         auto &ad = nd.arcs.at(usr.idx()).at(phys_pin);
@@ -557,6 +595,8 @@ struct Router2
         WireId cursor = ad.sink_wire;
         while (nd.wires.count(cursor)) {
             auto &wd = wire_data(cursor);
+            if (mt != nullptr && !thread_test_wire(*mt, wd))
+                return false;
             if (wd.curr_cong != 1)
                 return false;
             auto &uh = nd.wires.at(cursor).first;
@@ -835,7 +875,10 @@ struct Router2
         if (!nd.wires.count(cursor))
             return;
         while (cursor != nd.src_wire) {
-            if (!t.in_wire_by_loc.count(cursor)) {
+            // In a multi-threaded phase, a wire outside the thread's box (of a kept route) must not seed the
+            // search: seeding writes its visit data, which belongs to another thread of the phase.
+            const bool oob = is_mt && !thread_test_wire(t, wire_data(cursor));
+            if (!oob && !t.in_wire_by_loc.count(cursor)) {
                 t.in_wire_by_loc.insert(cursor);
                 for (auto dh : ctx->getPipsDownhill(cursor)) {
                     Loc dh_loc = ctx->getPipLocation(dh);
@@ -1261,14 +1304,15 @@ struct Router2
                 // Check if arc is already legally routed
                 const bool locked_to_source = arc_is_locked_to_source(net, usr.index, j);
                 const bool keep_existing_route =
-                        locked_to_source || (!failed_slack && check_arc_routing(net, usr.index, j));
+                        locked_to_source ||
+                        (!failed_slack && check_arc_routing(net, usr.index, j, is_mt ? &t : nullptr));
                 if (keep_existing_route) {
-                    update_wire_by_loc(t, net, usr.index, j, true);
+                    update_wire_by_loc(t, net, usr.index, j, is_mt);
                     continue;
                 }
 
                 // Ripup arc to start with
-                ripup_arc(net, usr.index, j);
+                ripup_arc(net, usr.index, j, is_mt ? &t : nullptr);
                 t.route_arcs.emplace_back(usr.index, j);
             }
         }
@@ -1806,6 +1850,7 @@ struct Router2
         for (auto &t : threads)
             t.join();
         threads.clear();
+        apply_oob_unbinds(tcs, 0, Nq);
         // Vertical splits
         for (int i = Nq; i < Nq + Nv; i++) {
             threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
@@ -1813,6 +1858,7 @@ struct Router2
         for (auto &t : threads)
             t.join();
         threads.clear();
+        apply_oob_unbinds(tcs, Nq, Nq + Nv);
         // Horizontal splits
         for (int i = Nq + Nv; i < Nq + Nv + Nh; i++) {
             threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
@@ -1820,6 +1866,7 @@ struct Router2
         for (auto &t : threads)
             t.join();
         threads.clear();
+        apply_oob_unbinds(tcs, Nq + Nv, Nq + Nv + Nh);
 #endif
         // Singlethreaded part of routing - nets that cross partitions
         // or don't fit within bounding box
