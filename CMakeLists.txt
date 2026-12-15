@@ -36,6 +36,7 @@ option(EXTERNAL_CHIPDB "Create build with pre-built chipdb binaries" OFF)
 option(WERROR "pass -Werror to compiler (used for CI)" OFF)
 option(PROFILER "Link against libprofiler" OFF)
 option(USE_IPO "Compile nextpnr with IPO" ON)
+option(NPNR_NATIVE_ARCH "Build with -march=native (-ffp-contract=off keeps results identical); the binary only runs on this CPU type" OFF)
 
 set(PROGRAM_PREFIX "" CACHE STRING "Name prefix for executables")
 
@@ -207,6 +208,11 @@ else()
         set(CMAKE_CXX_FLAGS_RELEASE "${WARN_FLAGS} -fPIC -O3 -g -pipe -fopenmp")
     else()
         set(CMAKE_CXX_FLAGS_RELEASE "${WARN_FLAGS} -fPIC -O3 -g -pipe")
+    endif()
+    # Tune for the build host.  -ffp-contract=off keeps floating-point results identical to a generic build:
+    # without it the FMA instructions -march=native enables would fuse the router's cost arithmetic.
+    if (NPNR_NATIVE_ARCH)
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native -ffp-contract=off")
     endif()
 endif()
 
