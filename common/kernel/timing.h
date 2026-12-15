@@ -86,6 +86,14 @@ struct TimingAnalyser
 
     float get_criticality(CellPortKey port) const { return ports.at(port).worst_crit; }
     float get_setup_slack(CellPortKey port) const { return ports.at(port).worst_setup_slack; }
+    // Restoring a saved state (router2's checkpoint loader)
+    bool has_port(CellPortKey port) const { return ports.count(port) != 0; }
+    void set_port_crit_slack(CellPortKey port, float crit, delay_t setup_slack)
+    {
+        auto &p = ports.at(port);
+        p.worst_crit = crit;
+        p.worst_setup_slack = setup_slack;
+    }
     float get_domain_setup_slack(CellPortKey port) const
     {
         delay_t slack = std::numeric_limits<delay_t>::max();

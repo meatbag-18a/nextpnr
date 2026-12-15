@@ -37,6 +37,9 @@
 #include <mutex>
 #include <queue>
 #include <set>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include "log.h"
 #include "nextpnr.h"
@@ -2318,6 +2321,16 @@ struct Router2
         }
     }
 
+#ifdef ARCH_HIMBAECHEL
+    // Resume from a checkpoint of another router2 process (NEXTPNR_ROUTER2_LOAD_CHECKPOINT); see
+    // tools/router2-checkpoint/README.md.
+#include "router2_checkpoint.inc"
+#else
+    bool ckpt_active = false;
+    int ckpt_maybe_load(int iter) { return iter; }
+    void ckpt_resume_do_route() {}
+#endif
+
     void operator()()
     {
         log_info("Running router2...\n");
@@ -2346,10 +2359,12 @@ struct Router2
         log_info("Running main router loop...\n");
         if (timing_driven)
             tmg.run(true);
+        iter = ckpt_maybe_load(iter); // no-op unless NEXTPNR_ROUTER2_LOAD_CHECKPOINT is set
         do {
-            ctx->sorted_shuffle(route_queue);
+            if (!ckpt_active) // a resumed iteration keeps the old process's queue order
+                ctx->sorted_shuffle(route_queue);
 
-            if (timing_driven && int(route_queue.size()) >= 30) {
+            if (!ckpt_active && timing_driven && int(route_queue.size()) >= 30) {
                 for (auto n : route_queue) {
                     NetInfo *ni = nets_by_udata.at(n);
                     auto &net = nets.at(n);
@@ -2394,7 +2409,10 @@ struct Router2
                 }
             }
 
-            do_route();
+            if (ckpt_active)
+                ckpt_resume_do_route();
+            else
+                do_route();
             update_route_delays();
             route_queue.clear();
             update_congestion();
