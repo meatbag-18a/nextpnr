@@ -35,9 +35,25 @@ option(STATIC_BUILD "Create static build" OFF)
 option(EXTERNAL_CHIPDB "Create build with pre-built chipdb binaries" OFF)
 option(WERROR "pass -Werror to compiler (used for CI)" OFF)
 option(PROFILER "Link against libprofiler" OFF)
+option(NPNR_TCMALLOC "Link against gperftools' tcmalloc_minimal as the memory allocator" OFF)
 option(USE_IPO "Compile nextpnr with IPO" ON)
 
 set(PROGRAM_PREFIX "" CACHE STRING "Name prefix for executables")
+
+if (NPNR_TCMALLOC)
+    find_library(TCMALLOC_MINIMAL_LIB tcmalloc_minimal)
+    if (NOT TCMALLOC_MINIMAL_LIB)
+        message(FATAL_ERROR "NPNR_TCMALLOC is ON but libtcmalloc_minimal was not found.\n"
+            "Install gperftools' tcmalloc_minimal with its development link, e.g. on Debian/Ubuntu:\n"
+            "    apt install libgoogle-perftools-dev\n"
+            "or configure with -DNPNR_TCMALLOC=OFF to build with the system allocator.")
+    endif()
+    message(STATUS "Linking tcmalloc_minimal: ${TCMALLOC_MINIMAL_LIB}")
+    # gperftools recommends these when linking tcmalloc with gcc/clang.
+    if (NOT MSVC)
+        add_compile_options(-fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free)
+    endif()
+endif()
 
 if (BUILD_GUI AND NOT BUILD_PYTHON)
     message(FATAL_ERROR "GUI requires Python to build")
@@ -371,6 +387,10 @@ function(add_nextpnr_architecture target)
 
     if (PROFILER)
         target_link_libraries(nextpnr-${target}-core INTERFACE profiler)
+    endif()
+
+    if (NPNR_TCMALLOC)
+        target_link_libraries(nextpnr-${target}-core INTERFACE ${TCMALLOC_MINIMAL_LIB})
     endif()
 
     add_sanitizers(nextpnr-${target}-core)
