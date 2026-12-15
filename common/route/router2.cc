@@ -225,6 +225,18 @@ struct Router2
 
     dict<WireId, int> wire_to_idx;
     std::vector<PerWireData> flat_wires;
+    // getWireDelay(w).maxDelay() per flat wire, for the default base cost (a chipdb node-timing walk otherwise)
+    std::vector<delay_t> flat_wire_delay;
+    bool base_cost_is_default = false;
+
+    // cfg.get_base_cost for the wire with index wire_idx; the default's sum, with the wire's delay from the cache
+    float base_cost(int wire_idx, WireId wire, PipId pip, float crit_weight)
+    {
+        if (base_cost_is_default)
+            return ctx->getDelayNS(ctx->getPipDelay(pip).maxDelay() + flat_wire_delay[wire_idx] +
+                                   ctx->getDelayEpsilon());
+        return cfg.get_base_cost(ctx, wire, pip, crit_weight);
+    }
 
     PerWireData &wire_data(WireId w) { return flat_wires[wire_to_idx.at(w)]; }
 
@@ -262,6 +274,7 @@ struct Router2
 
             wire_to_idx[wire] = int(flat_wires.size());
             flat_wires.push_back(pwd);
+            flat_wire_delay.push_back(ctx->getWireDelay(wire).maxDelay());
         }
 
         for (auto &net_pair : ctx->nets) {
@@ -283,6 +296,9 @@ struct Router2
     std::vector<PerResourceData> flat_resources;
 
     PerResourceData &resource_data(GroupId r) { return flat_resources[resource_to_idx.at(r)]; }
+
+    // False when the arch has no resource groups (xilinx): the per-edge resource checks can be skipped.
+    bool have_resources = false;
 
     void setup_resources()
     {
@@ -306,25 +322,30 @@ struct Router2
                     wire_to_resource.insert({dest_wire, entry->second});
             }
         }
+        have_resources = !flat_resources.empty();
     }
 
     struct QueuedWire
     {
 
         explicit QueuedWire(int wire = -1, WireScore score = WireScore{}, int randtag = 0)
-                : wire(wire), score(score), randtag(randtag) {};
+                : wire(wire), score{score.delay, score.cost}, total(score.total()), randtag(randtag) {};
 
         int wire;
-        WireScore score;
+        // togo_cost is only needed for the ordering, so the entry keeps the sum: the heap compares it
+        // O(log n) times per push and pop, and the entry stays 20 bytes
+        struct
+        {
+            float delay, cost;
+        } score;
+        float total; // score.cost + togo_cost
         int randtag = 0;
 
         struct Greater
         {
             bool operator()(const QueuedWire &lhs, const QueuedWire &rhs) const noexcept
             {
-                float lhs_score = lhs.score.cost + lhs.score.togo_cost,
-                      rhs_score = rhs.score.cost + rhs.score.togo_cost;
-                return lhs_score == rhs_score ? lhs.randtag > rhs.randtag : lhs_score > rhs_score;
+                return lhs.total == rhs.total ? lhs.randtag > rhs.randtag : lhs.total > rhs.total;
             }
         };
     };
@@ -341,8 +362,14 @@ struct Router2
         std::vector<NetInfo *> failed_nets;
 
         std::vector<std::pair<store_index<PortRef>, size_t>> route_arcs;
+        std::vector<std::pair<float, std::pair<store_index<PortRef>, size_t>>> arc_crits; // route_net's sort scratch
 
-        std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> fwd_queue, bwd_queue;
+        // A priority_queue that can be emptied without giving its storage back, so each arc reuses it.
+        struct WireQueue : std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater>
+        {
+            void clear() { this->c.clear(); }
+        };
+        WireQueue fwd_queue, bwd_queue;
         // Special case where one net has multiple logical arcs to the same physical sink
         pool<WireId> processed_sinks;
 
@@ -484,21 +511,22 @@ struct Router2
         ad.pre_routed = false;
     }
 
+    // base_cost: base_cost(wire_idx, wire, pip, crit_weight), which the caller has already computed for the delay.
+    // wire_idx: wire_to_idx of wire; bound: the net's entry for wire in nd.wires, nullptr when it has none.
     float score_wire_for_arc(NetInfo *net, store_index<PortRef> user, size_t phys_pin, WireId wire, PipId pip,
-                             float crit_weight)
+                             float crit_weight, float base_cost, int wire_idx, const std::pair<PipId, int> *bound)
     {
-        auto &wd = wire_data(wire);
+        auto &wd = flat_wires[wire_idx];
         auto &nd = nets.at(net->udata);
-        float base_cost = cfg.get_base_cost(ctx, wire, pip, crit_weight);
         int overuse = wd.curr_cong;
         float hist_cost = 1.0f + crit_weight * (wd.hist_cong_cost - 1.0f);
         float bias_cost = 0;
         float resource_hist_cost = 0.0f;
         float resource_present_cost = 0.0f;
         int source_uses = 0;
-        if (nd.wires.count(wire)) {
+        if (bound != nullptr) {
             overuse -= 1;
-            source_uses = nd.wires.at(wire).second;
+            source_uses = bound->second;
         }
         float present_cost = 1.0f + overuse * curr_cong_weight * crit_weight;
         if (pip != PipId()) {
@@ -507,7 +535,7 @@ struct Router2
                         ((std::abs(pl.x - nd.cx) + std::abs(pl.y - nd.cy)) / float(nd.hpwl));
         }
 
-        auto resource_key = wire_to_resource.find(wire);
+        auto resource_key = have_resources ? wire_to_resource.find(wire) : wire_to_resource.end();
         if (resource_key != wire_to_resource.end()) {
             auto &rd = flat_resources.at(resource_key->second);
             resource_hist_cost = 1.0f + crit_weight * (rd.hist_cong_cost - 1.0f);
@@ -539,11 +567,13 @@ struct Router2
     float get_togo_cost(NetInfo *net, store_index<PortRef> user, int wire, WireId src_sink, bool bwd, float crit_weight)
     {
         auto &nd = nets.at(net->udata);
+        auto fnd = nd.wires.find(flat_wires[wire].w);
+        return get_togo_cost(wire, src_sink, bwd, crit_weight, fnd == nd.wires.end() ? 0 : fnd->second.second);
+    }
+    // source_uses: how many arcs of the net already use the wire
+    float get_togo_cost(int wire, WireId src_sink, bool bwd, float crit_weight, int source_uses)
+    {
         auto &wd = flat_wires[wire];
-        int source_uses = 0;
-        if (nd.wires.count(wd.w)) {
-            source_uses = nd.wires.at(wd.w).second;
-        }
         // FIXME: timing/wirelength balance?
         delay_t est_delay = ctx->estimateDelay(bwd ? src_sink : wd.w, bwd ? wd.w : src_sink);
         return (ctx->getDelayNS(est_delay) / (1 + source_uses * crit_weight)) + cfg.ipin_cost_adder;
@@ -928,14 +958,8 @@ struct Router2
 
         for (; mode < 2; mode++) {
             // Clear out the queues
-            if (!t.fwd_queue.empty()) {
-                std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> new_queue;
-                t.fwd_queue.swap(new_queue);
-            }
-            if (!t.bwd_queue.empty()) {
-                std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> new_queue;
-                t.bwd_queue.swap(new_queue);
-            }
+            t.fwd_queue.clear();
+            t.bwd_queue.clear();
             // Unvisit any previously visited wires
             reset_wires(t);
 
@@ -1023,10 +1047,10 @@ struct Router2
                         WireId next = ctx->getPipDstWire(dh);
                         int next_idx = wire_to_idx.at(next);
                         WireScore next_score;
-                        next_score.delay = curr.score.delay + cfg.get_base_cost(ctx, next, dh, crit_weight);
-                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight);
-                        next_score.togo_cost =
-                                cfg.estimate_weight * get_togo_cost(net, i, next_idx, dst_wire, false, crit_weight);
+                        const float edge_base_cost = base_cost(next_idx, next, dh, crit_weight);
+                        next_score.delay = curr.score.delay + edge_base_cost;
+                        // The rejections below need only the delay: the cost and to-go
+                        // estimate (both pure) are computed for the edges that survive.
                         if (was_visited_fwd(next_idx, next_score.delay)) {
                             // Don't expand the same node twice.
                             continue;
@@ -1042,7 +1066,7 @@ struct Router2
                         if (fnd_wire != nd.wires.end() && fnd_wire->second.first != dh)
                             continue;
                         // Don't allow the same resource to be bound to the same net with a different value
-                        auto resource_key = ctx->getResourceKeyForPip(dh);
+                        auto resource_key = have_resources ? ctx->getResourceKeyForPip(dh) : GroupId();
                         if (resource_key != GroupId()) {
                             auto fnd_resource = nd.resources.find(resource_key);
                             if (fnd_resource != nd.resources.end() &&
@@ -1051,6 +1075,12 @@ struct Router2
                         }
                         if (!thread_test_wire(t, nwd))
                             continue; // thread safety issue
+                        const std::pair<PipId, int> *bound = fnd_wire != nd.wires.end() ? &fnd_wire->second : nullptr;
+                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight,
+                                                                               edge_base_cost, next_idx, bound);
+                        next_score.togo_cost =
+                                cfg.estimate_weight *
+                                get_togo_cost(next_idx, dst_wire, false, crit_weight, bound ? bound->second : 0);
                         set_visited_fwd(t, next_idx, dh, next_score.delay);
                         t.fwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
                     }
@@ -1098,12 +1128,8 @@ struct Router2
                         WireId next = ctx->getPipSrcWire(uh);
                         int next_idx = wire_to_idx.at(next);
                         WireScore next_score;
-                        next_score.delay = curr.score.delay + cfg.get_base_cost(ctx, next, uh, crit_weight);
-                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight);
-                        next_score.togo_cost = const_mode
-                                                       ? 0
-                                                       : cfg.estimate_weight * get_togo_cost(net, i, next_idx, src_wire,
-                                                                                             true, crit_weight);
+                        const float edge_base_cost = base_cost(next_idx, next, uh, crit_weight);
+                        next_score.delay = curr.score.delay + edge_base_cost;
                         if (was_visited_bwd(next_idx, next_score.delay)) {
                             // Don't expand the same node twice.
                             continue;
@@ -1115,7 +1141,7 @@ struct Router2
                         if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
                             continue;
                         // Don't allow the same resource to be bound to the same net with a different value
-                        auto resource_key = ctx->getResourceKeyForPip(uh);
+                        auto resource_key = have_resources ? ctx->getResourceKeyForPip(uh) : GroupId();
                         if (resource_key != GroupId()) {
                             auto fnd_resource = nd.resources.find(resource_key);
                             if (fnd_resource != nd.resources.end() &&
@@ -1124,6 +1150,14 @@ struct Router2
                         }
                         if (!thread_test_wire(t, nwd))
                             continue; // thread safety issue
+                        auto fnd_next = nd.wires.find(next);
+                        const std::pair<PipId, int> *bound = fnd_next != nd.wires.end() ? &fnd_next->second : nullptr;
+                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight,
+                                                                               edge_base_cost, next_idx, bound);
+                        next_score.togo_cost =
+                                const_mode ? 0
+                                           : cfg.estimate_weight * get_togo_cost(next_idx, src_wire, true, crit_weight,
+                                                                                 bound ? bound->second : 0);
                         set_visited_bwd(t, next_idx, uh, next_score.delay);
                         t.bwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
                     }
@@ -1272,11 +1306,16 @@ struct Router2
                 t.route_arcs.emplace_back(usr.index, j);
             }
         }
-        // Route most critical arc first
-        std::stable_sort(t.route_arcs.begin(), t.route_arcs.end(),
-                         [&](std::pair<store_index<PortRef>, size_t> a, std::pair<store_index<PortRef>, size_t> b) {
-                             return get_arc_crit(net, a.first) > get_arc_crit(net, b.first);
-                         });
+        // Route most critical arc first.  The criticalities are looked up once each, not per comparison.
+        if (t.route_arcs.size() > 1) {
+            t.arc_crits.clear();
+            for (auto &a : t.route_arcs)
+                t.arc_crits.emplace_back(get_arc_crit(net, a.first), a);
+            std::stable_sort(t.arc_crits.begin(), t.arc_crits.end(),
+                             [](const auto &a, const auto &b) { return a.first > b.first; });
+            for (size_t k = 0; k < t.route_arcs.size(); k++)
+                t.route_arcs[k] = t.arc_crits[k].second;
+        }
         for (auto a : t.route_arcs) {
             const bool this_net_needs_no_bounding_box = nd.bb_useless && !is_mt;
             auto res1 = this_net_needs_no_bounding_box ? ARC_RETRY_WITHOUT_BB
@@ -2330,6 +2369,11 @@ struct Router2
         partition_nets();
         curr_cong_weight = cfg.init_curr_cong_weight;
         hist_cong_weight = cfg.hist_cong_weight;
+        {
+            using BaseCostFn = float (*)(Context *, WireId, PipId, float);
+            auto fn = cfg.get_base_cost.target<BaseCostFn>();
+            base_cost_is_default = fn != nullptr && *fn == &default_base_cost;
+        }
         ThreadContext st;
         int iter = 1;
 
