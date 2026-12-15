@@ -281,6 +281,9 @@ struct Router2
                 }
             }
         }
+        if (cfg.stale_skip == Router2Cfg::STALE_SKIP_EXPAND)
+            for (auto &v : expanded_delay)
+                v.assign(flat_wires.size(), PerWireData::NOT_VISITED);
     }
 
     dict<GroupId, int> resource_to_idx;
@@ -854,13 +857,41 @@ struct Router2
         } while (did_something);
     }
 
+    // Lowest delay each wire's pips were walked at in the current search, per direction (fwd, bwd); only kept for
+    // router2/staleSkip=expand.  Reset with the visit data through dirty_wires.
+    std::vector<float> expanded_delay[2];
+
+    // Called for each popped queue entry that reaches the pip walk (dir 0 = fwd, 1 = bwd); true when the walk is
+    // to be skipped (see Router2Cfg::stale_skip).
+    bool skip_expansion(int dir, int wire, float delay)
+    {
+        switch (cfg.stale_skip) {
+        case Router2Cfg::STALE_SKIP_EXPAND: {
+            float &expanded = expanded_delay[dir][wire];
+            if (expanded <= delay)
+                return true;
+            expanded = delay;
+            return false;
+        }
+        case Router2Cfg::STALE_SKIP_POP: {
+            const auto &wd = flat_wires[wire];
+            return (dir ? wd.cost_bwd : wd.cost_fwd) < delay;
+        }
+        default:
+            return false;
+        }
+    }
+
     void reset_wires(ThreadContext &t)
     {
+        const bool track_expanded = cfg.stale_skip == Router2Cfg::STALE_SKIP_EXPAND;
         for (auto w : t.dirty_wires) {
             flat_wires[w].pip_fwd = PipId();
             flat_wires[w].pip_bwd = PipId();
             flat_wires[w].cost_fwd = PerWireData::NOT_VISITED;
             flat_wires[w].cost_bwd = PerWireData::NOT_VISITED;
+            if (track_expanded)
+                expanded_delay[0][w] = expanded_delay[1][w] = PerWireData::NOT_VISITED;
         }
         t.dirty_wires.clear();
     }
@@ -1061,7 +1092,10 @@ struct Router2
                         break;
                     }
                     auto &curr_data = flat_wires.at(curr.wire);
+                    const bool skip_walk = skip_expansion(0, curr.wire, curr.score.delay);
                     for (PipId dh : ctx->getPipsDownhill(curr_data.w)) {
+                        if (skip_walk)
+                            break;
                         // Skip pips outside of box in bounding-box mode
                         if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(dh)))
                             continue;
@@ -1135,7 +1169,10 @@ struct Router2
                     if (fnd_wire != nd.wires.end())
                         bound_pip = fnd_wire->second.first;
 
+                    const bool skip_walk = skip_expansion(1, curr.wire, curr.score.delay);
                     for (PipId uh : ctx->getPipsUphill(curr_data.w)) {
+                        if (skip_walk)
+                            break;
                         if (bound_pip != PipId() && bound_pip != uh)
                             continue;
                         if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(uh)))
@@ -3122,6 +3159,19 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // Order the route queue by worst absolute slack instead of by
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
+    }
+    {
+        std::string ss = "expand"; // the default: bit-identical to off
+        if (ctx->settings.count(ctx->id("router2/staleSkip")))
+            ss = ctx->settings.at(ctx->id("router2/staleSkip")).as_string();
+        if (ss == "off")
+            stale_skip = STALE_SKIP_OFF;
+        else if (ss == "expand")
+            stale_skip = STALE_SKIP_EXPAND;
+        else if (ss == "pop")
+            stale_skip = STALE_SKIP_POP;
+        else
+            log_error("router2/staleSkip: '%s' is not off, expand or pop\n", ss.c_str());
     }
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
