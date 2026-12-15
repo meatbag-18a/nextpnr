@@ -276,6 +276,14 @@ void XilinxImpl::init(Context *ctx)
             primitive_bucket_for_bel_type.emplace(bel_type, primitive_name);
     }
 
+    {
+        // Every chipdb name exists by now; see pip_name_flag().
+        const auto &names = *ctx->idstring_idx_to_str;
+        pip_name_flags.resize(names.size());
+        for (size_t i = 0; i < names.size(); i++)
+            pip_name_flags[i] = compute_pip_name_flags(*names[i]);
+    }
+
     tile_status.resize(ctx->chip_info->tile_insts.size());
     for (int i = 0; i < ctx->chip_info->tile_insts.ssize(); i++) {
         auto extra_data = tile_extra_data(i);
@@ -462,6 +470,17 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
     tts.bts->cells[z] = cell;
 }
 
+uint8_t XilinxImpl::compute_pip_name_flags(const std::string &s)
+{
+    uint8_t f = 0;
+    if (s.find("CK_BUFRCLK") != std::string::npos || s.find("RCLK_BEFORE_DIV") != std::string::npos ||
+        s.find("RCLK_OUT") != std::string::npos || s.find("RCLK2RCLK") != std::string::npos)
+        f |= NAME_BUFR_CLOCK_PATH;
+    if (boost::starts_with(s, "CLK_BUFG_TOP_R") || boost::starts_with(s, "CLK_BUFG_BOT_R"))
+        f |= NAME_CLK_BUFG_R_TILE;
+    return f;
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
@@ -506,17 +525,12 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         }
         if (!design_has_bufr) {
             IdString dst = IdString(chip_tile_info(ctx->chip_info, pip.tile).wires[pip_data.dst_wire].name);
-            const std::string &d = dst.str(ctx);
-            bool drives_bufr_clock_path =
-                    d.find("CK_BUFRCLK") != std::string::npos || d.find("RCLK_BEFORE_DIV") != std::string::npos ||
-                    d.find("RCLK_OUT") != std::string::npos || d.find("RCLK2RCLK") != std::string::npos;
+            bool drives_bufr_clock_path = pip_name_flag(dst) & NAME_BUFR_CLOCK_PATH;
             if (drives_bufr_clock_path)
                 return true;
         }
         IdString tt = IdString(chip_tile_info(ctx->chip_info, pip.tile).type_name);
-        std::string tts = tt.str(ctx);
-        bool tile_is_clk_bufg_r =
-                (boost::starts_with(tts, "CLK_BUFG_TOP_R") || boost::starts_with(tts, "CLK_BUFG_BOT_R"));
+        bool tile_is_clk_bufg_r = pip_name_flag(tt) & NAME_CLK_BUFG_R_TILE;
         if (tile_is_clk_bufg_r) {
             bool has_bound_bufgctrl = false;
             const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);

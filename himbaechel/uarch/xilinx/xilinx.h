@@ -178,6 +178,21 @@ struct XilinxImpl : HimbaechelAPI
     mutable dict<PseudoPipKey, std::vector<std::string>> pseudo_pip_config;
     mutable bool pseudo_pip_keys_valid = false;
     bool is_pip_unavail(PipId pip) const;
+    // is_pip_unavail's name tests, precomputed per IdString index (built in init(), read-only afterwards, so safe
+    // for the router threads).  An index past the end (a name created later) falls back to the string test.
+    enum : uint8_t
+    {
+        NAME_BUFR_CLOCK_PATH = 1, // wire name contains CK_BUFRCLK / RCLK_BEFORE_DIV / RCLK_OUT / RCLK2RCLK
+        NAME_CLK_BUFG_R_TILE = 2, // tile type name starts with CLK_BUFG_TOP_R / CLK_BUFG_BOT_R
+    };
+    std::vector<uint8_t> pip_name_flags;
+    static uint8_t compute_pip_name_flags(const std::string &s);
+    uint8_t pip_name_flag(IdString name) const
+    {
+        if (name.index >= 0 && size_t(name.index) < pip_name_flags.size())
+            return pip_name_flags[name.index];
+        return compute_pip_name_flags(name.str(ctx));
+    }
     // Does this design instantiate a BUFR?  The regional-clock datapath
     // (RCLK_BEFORE_DIV -> RCLK_OUT -> RCLK2RCLK -> CK_BUFRCLK) runs through a
     // BUFR, so those wires are a buffer's output rather than general routing.
