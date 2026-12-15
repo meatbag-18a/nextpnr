@@ -435,6 +435,16 @@ po::options_description CommandHandler::getGeneralOptions()
                           "non-improving smoothing rounds to tolerate before stopping (default 0)");
     general.add_options()("router2-slack-order",
                           "order the router queue by worst absolute slack rather than by criticality");
+    general.add_options()("router2-partition-box", po::value<std::string>(),
+                          "routing (default) or pins: which box bins a net into a parallel routing region "
+                          "(pins: the pins' box plus a margin; the routing box still bounds the search)");
+    general.add_options()("router2-partition-levels", po::value<int>(),
+                          "depth of router2's spatial partition tree (0 = serial, 1 = default 4/2/2 scheme); "
+                          "--threads sets the workers and never changes the result");
+    general.add_options()("router2-opt", po::value<std::vector<std::string>>()->composing(),
+                          "set router2/KEY=VALUE (e.g. partitionPromoteAfter=3: promote a pin-box-binned net to its "
+                          "routing box after 3 instead of 2 consecutive overused iterations; partitionDetour=0, "
+                          "partitionPatience=3, partitionMargin=3)");
 
     general.add_options()("report", po::value<std::string>(),
                           "write timing and utilization report in JSON format to file");
@@ -612,6 +622,18 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("router2/smoothStagnant")] = vm["router2-smooth-stagnant"].as<int>();
     if (vm.count("router2-slack-order"))
         ctx->settings[ctx->id("router2/slackOrder")] = true;
+    if (vm.count("router2-partition-box"))
+        ctx->settings[ctx->id("router2/partitionBox")] = vm["router2-partition-box"].as<std::string>();
+    if (vm.count("router2-partition-levels"))
+        ctx->settings[ctx->id("router2/partitionLevels")] = vm["router2-partition-levels"].as<int>();
+    if (vm.count("router2-opt")) {
+        for (auto &kv : vm["router2-opt"].as<std::vector<std::string>>()) {
+            auto eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0)
+                log_error("--router2-opt expects KEY=VALUE, got '%s'\n", kv.c_str());
+            ctx->settings[ctx->id("router2/" + kv.substr(0, eq))] = kv.substr(eq + 1);
+        }
+    }
 
     if (vm.count("static-dump-density"))
         ctx->settings[ctx->id("static/dump_density")] = true;

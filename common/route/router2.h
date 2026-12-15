@@ -87,6 +87,38 @@ struct Router2Cfg
 
     std::string heatmap;
     std::function<float(Context *ctx, WireId wire, PipId pip, float crit_weight)> get_base_cost = default_base_cost;
+
+    // Spatial partitioning for parallel routing (see do_route()).
+    //   router2/partitionBox=routing|pins: which box decides a net's bin.  routing = the net's routing box
+    //     (historical); pins = its pins' box plus partitionMargin (the routing box still bounds the search).
+    //   router2/partitionLevels=N: depth of the partition tree (0 = everything serial, 1 = the historical
+    //     4/2/2 scheme).  The tree comes from placement only, never from the thread count.
+    //   routing + 1 level reproduces the historical results bit for bit.
+    enum PartitionBox
+    {
+        PART_BOX_ROUTING,
+        PART_BOX_PINS,
+    } partition_box = PART_BOX_ROUTING;
+    int partition_levels = 1;
+    int partition_margin = 3;
+    // S1 (router2/partitionPromoteAfter=K): a net on an overused wire in K consecutive iterations is binned by its
+    // routing box for the rest of the run; a net that failed in a thread or had its box grown is promoted at once.
+    // K=2 (default) is the routability-first choice.  K=3 coincides with budget mode's first box growth (at
+    // fail_count 3) and keeps more nets parallel, at the price of one more clipped iteration for a net that really
+    // has to leave its cell.  K=1 promotes every queued net from iteration 2 on.  0: overuse never promotes.
+    int partition_promote_after = 2;
+    // S2: promote a net whose routing box was cut by its bin's region and whose routed arc delay exceeds
+    // detour * estimateDelay + detourMinNs.  0 = off.  detourRequeue: also re-route it next iteration (with its
+    // routing box), unless that iteration is otherwise legal.
+    float partition_detour = 1.5f;
+    float partition_detour_min_ns = 0.5f;
+    bool partition_detour_requeue = true;
+    // S3: once overuse has not improved for this many iterations, go back to the historical scheme.  0 = off.
+    int partition_patience = 3;
+    // S3 cap: from this iteration on, the historical scheme regardless of progress.  0 = off.
+    int partition_end_iter = 0;
+    // Worker threads for the partitioned phase: --threads, else the hardware's.  Does not affect results.
+    int partition_threads = 1;
 };
 
 void router2(Context *ctx, const Router2Cfg &cfg);

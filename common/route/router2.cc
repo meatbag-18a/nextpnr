@@ -31,6 +31,11 @@
 #include <algorithm>
 #include <boost/container/flat_map.hpp>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <memory>
+#include <thread>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -358,14 +363,27 @@ struct Router2
         dict<std::pair<int, int>, pool<WireId>> wire_by_loc;
 
         // Multi-threaded phases only: the shared-state updates this thread may not make itself because the wire
-        // lies outside its box (another thread of the same phase owns it).  See apply_oob_unbinds().
-        std::vector<int> oob_unbind_wires;                      // curr_cong decrements, applied after the join
+        // lies outside its box (another thread of the same phase owns it).  See apply_oob in do_route().
+        std::vector<int> oob_unbind_wires;                      // curr_cong decrements, applied by do_route()
         std::vector<std::pair<GroupId, int>> oob_unbind_values; // resource value_count decrements, likewise
+        // The thread box contains every wire location (set_thread_box): the region test cannot reject a wire.
+        bool box_all = false;
     };
+
+    BoundingBox wire_loc_span; // min/max of PerWireData::x/y over all wires (partition_nets)
+
+    void set_thread_box(ThreadContext &t, const BoundingBox &bb)
+    {
+        t.bb = bb;
+        t.box_all = bb.x0 <= wire_loc_span.x0 && bb.y0 <= wire_loc_span.y0 && bb.x1 >= wire_loc_span.x1 &&
+                    bb.y1 >= wire_loc_span.y1;
+    }
 
     bool thread_test_wire(ThreadContext &t, PerWireData &w)
     {
-        return w.x >= t.bb.x0 && w.x <= t.bb.x1 && w.y >= t.bb.y0 && w.y <= t.bb.y1;
+        // box_all first: a whole-device context (the serial bin) then never touches the wire's location, which can
+        // lie on a different cache line than its visit data.
+        return t.box_all || (w.x >= t.bb.x0 && w.x <= t.bb.x1 && w.y >= t.bb.y0 && w.y <= t.bb.y1);
     }
 
     enum ArcRouteResult
@@ -437,7 +455,7 @@ struct Router2
 
     // mt: the calling thread's context in a multi-threaded phase, nullptr otherwise.  The net-local data is
     // updated at once; the shared per-wire/per-resource counts of a wire outside mt->bb are owned by another
-    // thread of the phase, so their decrements are queued in mt and applied by apply_oob_unbinds().
+    // thread of the phase, so their decrements are queued in mt and applied by do_route() (apply_oob).
     void unbind_pip_internal(PerNetData &net, store_index<PortRef> user, WireId wire, ThreadContext *mt = nullptr)
     {
         auto &wd = wire_data(wire);
@@ -484,20 +502,6 @@ struct Router2
         }
     }
 
-    // After the threads of a multi-threaded phase have joined: apply the shared-state decrements they deferred
-    // (unbind_pip_internal).  Decrements commute, so the result does not depend on the order or the scheduling.
-    void apply_oob_unbinds(std::vector<ThreadContext> &tcs, int from, int to)
-    {
-        for (int i = from; i < to; i++) {
-            auto &t = tcs.at(i);
-            for (int w : t.oob_unbind_wires)
-                --flat_wires.at(w).curr_cong;
-            for (auto &rv : t.oob_unbind_values)
-                unbind_resource_value(resource_data(rv.first), rv.second);
-            t.oob_unbind_wires.clear();
-            t.oob_unbind_values.clear();
-        }
-    }
 
     void ripup_arc(NetInfo *net, store_index<PortRef> user, size_t phys_pin, ThreadContext *mt = nullptr)
     {
@@ -1708,10 +1712,243 @@ struct Router2
             out << u.first.c_str(ctx) << "," << u.second << std::endl;
     }
 
+    // ---- spatial partitioning for parallel routing ------------------------------------------------------------
+    //
+    // Nets are binned into a tree of regions computed once from placement (recursive median bisection of the
+    // net centroids).  Every internal node P has a split point (mx, my) and five kinds of bin: its four child
+    // quadrants (recursively), two y-halves (one side of my, crossing mx), two x-halves, and its own bin
+    // (crossing both).  A bin may only enqueue wires whose notional location lies in its region, so bins whose
+    // regions are disjoint can run concurrently.  Execution order is a fixed DAG: a node's y-halves wait for its
+    // children, its x-halves for its y-halves, its own bin for its x-halves; the root's own bin is the serial
+    // bin.  Each bin routes its nets in queue order with its own RNG, so the result does not depend on how many
+    // workers run the DAG or in which order ready bins are picked.
+    //
+    // router2/partitionLevels=1 with router2/partitionBox=routing is exactly the historical 4/2/2 scheme (same
+    // split, same bins, same predicates, same RNG seeding order).  Every other configuration bins a net by a key
+    // box that also contains its source, sinks and every wire it currently holds, so that ripping up or seeding
+    // from its old route never touches a wire outside its bin's region.
     int mid_x = 0, mid_y = 0;
+
+    struct PartNode
+    {
+        BoundingBox reg; // inclusive; the high side reaches INT_MAX, as the historical thread boxes did
+        int mx = 0, my = 0, depth = 0;
+        int nnets = 0;                   // nets whose centroid lies in the node (build-time, for the summary)
+        int child[4] = {-1, -1, -1, -1}; // [y side * 2 + x side], side 0 = low (<= split), 1 = high (> split)
+        int bin_own = -1, bin_yh[2] = {-1, -1}, bin_xh[2] = {-1, -1};
+        bool leaf() const { return child[0] < 0; }
+    };
+    struct PartBin
+    {
+        BoundingBox reg;
+        int node = 0;
+        int kind = 0; // 0 leaf, 1 y-half, 2 x-half, 3 own bin of an internal node (the root's is the serial bin)
+        std::vector<int> waiters; // bins that wait for this one
+        int ndeps = 0;
+    };
+    struct PartTree
+    {
+        int levels = 0;
+        bool relaxed = false; // y-halves wait only for the two children on their side (see part_build)
+        std::vector<PartNode> nodes;
+        std::vector<PartBin> bins; // canonical order: RNG seeding and serial-retry order
+        int root_bin = -1;
+        int leaves = 0;
+    };
+    PartTree part_tree, part_tree_legacy;
+
+    // Per-net partitioning state (kept outside PerNetData so that the checkpoint layout is unchanged).
+    enum : uint8_t
+    {
+        PART_WHY_NONE = 0,
+        PART_WHY_OVERUSE,
+        PART_WHY_MTFAIL,
+        PART_WHY_BBEXP,
+        PART_WHY_DETOUR,
+        PART_WHY_INHERITED, // from a checkpoint's fail_count / bb_expansions
+    };
+    std::vector<uint8_t> part_wide;    // S1: sticky promotion, binned by its routing box; value = reason
+    // Routed this iteration in a thread bin by its pin box: 1 = its routing box fits the bin's region, 2 = the
+    // region cut its routing box (S2 candidates).
+    std::vector<uint8_t> part_clipped;
+    std::vector<int> part_detour_new; // S2 promotions of this iteration, requeued by part_after_congestion
+    bool part_endgame = false;         // S3 fired: the historical scheme from now on
+    int part_best_overused = std::numeric_limits<int>::max(), part_stall = 0;
+
+    struct PartCounters
+    {
+        int queued = 0, by_kind[4] = {}, root = 0, wide_queued = 0, clipped = 0, cut = 0, mt_failed = 0, uncontained = 0;
+        int requeued = 0;
+        // S1, per iteration: overused nets still binned by their pin box, by consecutive overused iterations
+        // (fail_count 1, 2, >=3).  K=1 promotes all three groups, K=2 the last two, K=3 only the last.
+        int s1_fc[3] = {};
+        int promoted[6] = {};
+        double mt_wall = 0, mt_busy = 0, root_wall = 0, retry_wall = 0, bin_wall_max = 0;
+        int workers = 0;
+        bool ran = false;
+        int oob_deferred = 0;
+    } part_ctr;
+
+    bool part_legacy_now() const
+    {
+        return part_endgame || (cfg.partition_box == Router2Cfg::PART_BOX_ROUTING && cfg.partition_levels == 1);
+    }
+
+    static int part_median(const std::map<int, int> &hist, int halfway, int fallback)
+    {
+        int accum = 0, m = fallback;
+        for (auto &p : hist) {
+            if (accum < halfway && (accum + p.second) >= halfway)
+                m = p.first;
+            accum += p.second;
+        }
+        return m;
+    }
+
+    // relaxed: a y-half waits only for the two children on its own side of my (the only ones its region overlaps)
+    // instead of all four.  Only valid when every bin reads and writes strictly inside its region, i.e. not for
+    // the historical scheme (legacy predicates; a net's old route may lie outside its thread box).
+    void part_build(PartTree &T, int levels, bool relaxed)
+    {
+        T = PartTree();
+        T.levels = levels;
+        T.relaxed = relaxed;
+        const int imax = std::numeric_limits<int>::max();
+        PartNode root;
+        root.reg = BoundingBox(0, 0, imax, imax);
+        T.nodes.push_back(root);
+        const int gx = ctx->getGridDimX(), gy = ctx->getGridDimY();
+        // Split recursively; members[] holds the nets whose centroid lies in the node.
+        std::function<void(int, std::vector<int> &)> split = [&](int ni, std::vector<int> &members) {
+            T.nodes[ni].nnets = int(members.size());
+            if (T.nodes[ni].depth >= levels)
+                return;
+            int mx, my;
+            BoundingBox reg = T.nodes[ni].reg;
+            if (ni == 0) {
+                mx = mid_x; // the historical split, from partition_nets()
+                my = mid_y;
+            } else {
+                int lox = std::max(reg.x0, 0), hix = std::min(reg.x1, gx - 1);
+                int loy = std::max(reg.y0, 0), hiy = std::min(reg.y1, gy - 1);
+                const int min_span = 4; // tiles; smaller cells are not worth a split
+                if (hix - lox + 1 < 2 * min_span || hiy - loy + 1 < 2 * min_span || int(members.size()) < 64)
+                    return;
+                std::map<int, int> cxs, cys;
+                for (int n : members) {
+                    ++cxs[nets.at(n).cx];
+                    ++cys[nets.at(n).cy];
+                }
+                int halfway = int(members.size()) / 2;
+                mx = std::min(std::max(part_median(cxs, halfway, (lox + hix) / 2), lox + min_span - 1), hix - min_span);
+                my = std::min(std::max(part_median(cys, halfway, (loy + hiy) / 2), loy + min_span - 1), hiy - min_span);
+            }
+            T.nodes[ni].mx = mx;
+            T.nodes[ni].my = my;
+            std::vector<int> sub[4];
+            for (int n : members) {
+                int xs = nets.at(n).cx > mx, ys = nets.at(n).cy > my;
+                sub[ys * 2 + xs].push_back(n);
+            }
+            members.clear();
+            members.shrink_to_fit();
+            for (int c = 0; c < 4; c++) {
+                int xs = c & 1, ys = c >> 1;
+                PartNode ch;
+                ch.reg = BoundingBox(xs ? mx + 1 : reg.x0, ys ? my + 1 : reg.y0, xs ? reg.x1 : mx, ys ? reg.y1 : my);
+                ch.depth = T.nodes[ni].depth + 1;
+                T.nodes[ni].child[c] = int(T.nodes.size());
+                T.nodes.push_back(ch);
+            }
+            for (int c = 0; c < 4; c++)
+                split(T.nodes[ni].child[c], sub[c]);
+        };
+        std::vector<int> all;
+        for (int i = 0; i < int(nets.size()); i++)
+            if (nets.at(i).cx != -1)
+                all.push_back(i);
+        split(0, all);
+        // Bins in canonical order: leaves (depth-first), then per depth from the deepest internal level up to the
+        // root: all y-halves, all x-halves, all own bins.  For one level this is the historical order
+        // q0..q3, v0, v1, h0, h1, serial.
+        auto add_bin = [&](int ni, int kind, BoundingBox reg) {
+            PartBin b;
+            b.node = ni;
+            b.kind = kind;
+            b.reg = reg;
+            T.bins.push_back(b);
+            return int(T.bins.size()) - 1;
+        };
+        std::vector<int> dfs;
+        std::function<void(int)> walk = [&](int ni) {
+            dfs.push_back(ni);
+            if (!T.nodes[ni].leaf())
+                for (int c = 0; c < 4; c++)
+                    walk(T.nodes[ni].child[c]);
+        };
+        walk(0);
+        int maxdepth = 0;
+        for (int ni : dfs)
+            if (T.nodes[ni].leaf()) {
+                T.nodes[ni].bin_own = add_bin(ni, 0, T.nodes[ni].reg);
+                ++T.leaves;
+            } else
+                maxdepth = std::max(maxdepth, T.nodes[ni].depth);
+        for (int d = maxdepth; d >= 0; d--) {
+            for (int ni : dfs) {
+                PartNode &n = T.nodes[ni];
+                if (n.leaf() || n.depth != d)
+                    continue;
+                n.bin_yh[0] = add_bin(ni, 1, BoundingBox(n.reg.x0, n.reg.y0, n.reg.x1, n.my));
+                n.bin_yh[1] = add_bin(ni, 1, BoundingBox(n.reg.x0, n.my + 1, n.reg.x1, n.reg.y1));
+            }
+            for (int ni : dfs) {
+                PartNode &n = T.nodes[ni];
+                if (n.leaf() || n.depth != d)
+                    continue;
+                n.bin_xh[0] = add_bin(ni, 2, BoundingBox(n.reg.x0, n.reg.y0, n.mx, n.reg.y1));
+                n.bin_xh[1] = add_bin(ni, 2, BoundingBox(n.mx + 1, n.reg.y0, n.reg.x1, n.reg.y1));
+            }
+            for (int ni : dfs) {
+                PartNode &n = T.nodes[ni];
+                if (n.leaf() || n.depth != d)
+                    continue;
+                n.bin_own = add_bin(ni, 3, n.reg);
+            }
+        }
+        T.root_bin = T.nodes[0].bin_own;
+        // Dependencies
+        auto dep = [&](int before, int after) {
+            T.bins[before].waiters.push_back(after);
+            ++T.bins[after].ndeps;
+        };
+        for (auto &n : T.nodes) {
+            if (n.leaf())
+                continue;
+            for (int c = 0; c < 4; c++)
+                for (int s = 0; s < 2; s++)
+                    if (!relaxed || (c >> 1) == s)
+                        dep(T.nodes[n.child[c]].bin_own, n.bin_yh[s]);
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < 2; b++)
+                    dep(n.bin_yh[a], n.bin_xh[b]);
+            for (int s = 0; s < 2; s++)
+                dep(n.bin_xh[s], n.bin_own);
+        }
+    }
 
     void partition_nets()
     {
+        // Span of all notional wire locations: a thread box that contains it rejects no wire (set_thread_box).
+        for (size_t k = 0; k < flat_wires.size(); k++) {
+            const auto &wd = flat_wires[k];
+            if (k == 0)
+                wire_loc_span = BoundingBox(wd.x, wd.y, wd.x, wd.y);
+            wire_loc_span.x0 = std::min<int>(wire_loc_span.x0, wd.x);
+            wire_loc_span.y0 = std::min<int>(wire_loc_span.y0, wd.y);
+            wire_loc_span.x1 = std::max<int>(wire_loc_span.x1, wd.x);
+            wire_loc_span.y1 = std::max<int>(wire_loc_span.y1, wd.y);
+        }
         // Create a histogram of positions in X and Y positions
         std::map<int, int> cxs, cys;
         for (auto &n : nets) {
@@ -1720,49 +1957,138 @@ struct Router2
             if (n.cy != -1)
                 ++cys[n.cy];
         }
-        // 4-way split for now
-        int accum_x = 0, accum_y = 0;
+        // The root split (historical: the median over all nets)
         int halfway = int(nets.size()) / 2;
-        for (auto &p : cxs) {
-            if (accum_x < halfway && (accum_x + p.second) >= halfway)
-                mid_x = p.first;
-            accum_x += p.second;
-        }
-        for (auto &p : cys) {
-            if (accum_y < halfway && (accum_y + p.second) >= halfway)
-                mid_y = p.first;
-            accum_y += p.second;
-        }
+        mid_x = part_median(cxs, halfway, 0);
+        mid_y = part_median(cys, halfway, 0);
         if (ctx->verbose) {
             log_info("    x splitpoint: %d\n", mid_x);
             log_info("    y splitpoint: %d\n", mid_y);
         }
-        std::vector<int> bins(5, 0);
-        for (auto &n : nets) {
-            if (n.bb.x0 < mid_x && n.bb.x1 < mid_x && n.bb.y0 < mid_y && n.bb.y1 < mid_y)
-                ++bins[0]; // TL
-            else if (n.bb.x0 >= mid_x && n.bb.x1 >= mid_x && n.bb.y0 < mid_y && n.bb.y1 < mid_y)
-                ++bins[1]; // TR
-            else if (n.bb.x0 < mid_x && n.bb.x1 < mid_x && n.bb.y0 >= mid_y && n.bb.y1 >= mid_y)
-                ++bins[2]; // BL
-            else if (n.bb.x0 >= mid_x && n.bb.x1 >= mid_x && n.bb.y0 >= mid_y && n.bb.y1 >= mid_y)
-                ++bins[3]; // BR
-            else
-                ++bins[4]; // cross-boundary
-        }
+        part_build(part_tree_legacy, 1, /*relaxed=*/false);
+        // part_tree is only used by the non-legacy schemes (routing+levels 1 always runs part_tree_legacy), whose
+        // key box contains everything a net reads or writes, so the relaxed DAG is safe for it.
+        part_build(part_tree, cfg.partition_levels, /*relaxed=*/true);
+        part_wide.assign(nets.size(), PART_WHY_NONE);
+        part_clipped.assign(nets.size(), 0);
+        if (cfg.partition_box != Router2Cfg::PART_BOX_ROUTING || cfg.partition_levels != 1 || ctx->verbose)
+            log_info("    router2 partition: box=%s levels=%d (%d leaf cells, %d bins), threads=%d, promoteAfter=%d, "
+                 "detour=%.2f, patience=%d\n",
+                 cfg.partition_box == Router2Cfg::PART_BOX_PINS ? "pins" : "routing", cfg.partition_levels,
+                 part_tree.leaves, int(part_tree.bins.size()), cfg.partition_threads, cfg.partition_promote_after,
+                 cfg.partition_detour, cfg.partition_patience);
         if (ctx->verbose)
-            for (int i = 0; i < 5; i++)
-                log_info("        bin %d N=%d\n", i, bins[i]);
+            part_log_tree(part_tree);
     }
 
-    void router_thread(ThreadContext &t, bool is_mt)
+    // Compact tree summary (verbose): per depth the internal nodes' splits, then the leaf cells' sizes and nets.
+    void part_log_tree(const PartTree &T)
     {
-        for (auto n : t.route_nets) {
-            bool result = route_net(t, n, is_mt);
-            if (!result)
-                t.failed_nets.push_back(n);
+        const int gx = ctx->getGridDimX(), gy = ctx->getGridDimY();
+        auto w = [&](const BoundingBox &r) { return std::min(r.x1, gx - 1) - std::max(r.x0, 0) + 1; };
+        auto h = [&](const BoundingBox &r) { return std::min(r.y1, gy - 1) - std::max(r.y0, 0) + 1; };
+        int maxd = 0;
+        for (auto &n : T.nodes)
+            maxd = std::max(maxd, n.depth);
+        for (int d = 0; d <= maxd; d++) {
+            std::string inner, leaves;
+            int nleaf = 0, lnets_min = std::numeric_limits<int>::max(), lnets_max = 0;
+            for (auto &n : T.nodes) {
+                if (n.depth != d)
+                    continue;
+                if (!n.leaf()) {
+                    inner += stringf(" [%dx%d@%d,%d n=%d split %d,%d]", w(n.reg), h(n.reg), std::max(n.reg.x0, 0),
+                                     std::max(n.reg.y0, 0), n.nnets, n.mx, n.my);
+                } else {
+                    ++nleaf;
+                    lnets_min = std::min(lnets_min, n.nnets);
+                    lnets_max = std::max(lnets_max, n.nnets);
+                    if (nleaf <= 16)
+                        leaves += stringf(" %dx%d:%d", w(n.reg), h(n.reg), n.nnets);
+                }
+            }
+            if (!inner.empty())
+                log_info("        depth %d nodes:%s\n", d, inner.c_str());
+            if (nleaf > 0)
+                log_info("        depth %d leaves (%d, nets %d..%d, WxH:nets):%s%s\n", d, nleaf, lnets_min, lnets_max,
+                         leaves.c_str(), nleaf > 16 ? " ..." : "");
+        }
+        log_info("        DAG: %s deps, %d bins\n", T.relaxed ? "relaxed" : "strict", int(T.bins.size()));
+    }
+
+    // Box of the notional locations of a net's source, sinks and currently bound wires; false if it has none.
+    bool part_occupied_box(int n, BoundingBox &b)
+    {
+        auto &nd = nets.at(n);
+        bool any = false;
+        auto add = [&](WireId w) {
+            if (w == WireId())
+                return;
+            auto &wd = wire_data(w);
+            if (!any) {
+                b = BoundingBox(wd.x, wd.y, wd.x, wd.y);
+                any = true;
+            } else {
+                b.x0 = std::min<int>(b.x0, wd.x);
+                b.y0 = std::min<int>(b.y0, wd.y);
+                b.x1 = std::max<int>(b.x1, wd.x);
+                b.y1 = std::max<int>(b.y1, wd.y);
+            }
+        };
+        add(nd.src_wire);
+        for (auto &usr : nd.arcs)
+            for (auto &ad : usr)
+                add(ad.sink_wire);
+        for (auto &w : nd.wires)
+            add(w.first);
+        return any;
+    }
+
+    static bool part_box_valid(const BoundingBox &b) { return b.x0 <= b.x1 && b.y0 <= b.y1; }
+    static bool part_box_inside(const BoundingBox &in, const BoundingBox &out)
+    {
+        return in.x0 >= out.x0 && in.x1 <= out.x1 && in.y0 >= out.y0 && in.y1 <= out.y1;
+    }
+
+    // Bin of a key box: the historical predicates (legacy) or containment in the bin's region.
+    int part_assign(const PartTree &T, const BoundingBox &k, bool legacy) const
+    {
+        int ni = 0;
+        while (true) {
+            const PartNode &n = T.nodes[ni];
+            if (n.leaf())
+                return n.bin_own;
+            int xs, ys;
+            if (legacy) {
+                xs = (k.x0 < n.mx && k.x1 < n.mx) ? 0 : (k.x0 >= n.mx && k.x1 >= n.mx) ? 1 : -1;
+                ys = (k.y0 < n.my && k.y1 < n.my) ? 0 : (k.y0 >= n.my && k.y1 >= n.my) ? 1 : -1;
+            } else {
+                xs = k.x1 <= n.mx ? 0 : k.x0 >= n.mx + 1 ? 1 : -1;
+                ys = k.y1 <= n.my ? 0 : k.y0 >= n.my + 1 ? 1 : -1;
+            }
+            if (xs >= 0 && ys >= 0) {
+                ni = n.child[ys * 2 + xs];
+                continue;
+            }
+            if (ys >= 0)
+                return n.bin_yh[ys];
+            if (xs >= 0)
+                return n.bin_xh[xs];
+            return n.bin_own;
         }
     }
+
+    // S1: promote a net to its routing box for the rest of the run.
+    void part_promote(int n, uint8_t why)
+    {
+        if (part_wide.at(n) != PART_WHY_NONE)
+            return;
+        part_wide.at(n) = why;
+        ++part_ctr.promoted[why];
+    }
+
+    // Persistent worker contexts (queues keep their storage between iterations).
+    std::vector<std::unique_ptr<ThreadContext>> part_workers;
 
     void do_route()
     {
@@ -1770,112 +2096,312 @@ struct Router2
         if (route_queue.size() < 200) {
             ThreadContext st;
             st.rng.rngseed(ctx->rng64());
-            st.bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+            set_thread_box(st, BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()));
             for (size_t j = 0; j < route_queue.size(); j++) {
+                part_clipped.at(route_queue[j]) = 0;
                 route_net(st, nets_by_udata[route_queue[j]], false);
             }
             return;
         }
-        const int Nq = 4, Nv = 2, Nh = 2;
-        const int N = Nq + Nv + Nh;
-        std::vector<ThreadContext> tcs(N + 1);
-        for (auto &th : tcs) {
-            th.rng.rngseed(ctx->rng64());
-        }
-        int le_x = mid_x;
-        int rs_x = mid_x;
-        int le_y = mid_y;
-        int rs_y = mid_y;
-        // Set up thread bounding boxes
-        tcs.at(0).bb = BoundingBox(0, 0, mid_x, mid_y);
-        tcs.at(1).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), le_y);
-        tcs.at(2).bb = BoundingBox(0, mid_y + 1, mid_x, std::numeric_limits<int>::max());
-        tcs.at(3).bb =
-                BoundingBox(mid_x + 1, mid_y + 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(4).bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), mid_y);
-        tcs.at(5).bb = BoundingBox(0, mid_y + 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(6).bb = BoundingBox(0, 0, mid_x, std::numeric_limits<int>::max());
-        tcs.at(7).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(8).bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
+        const bool legacy = part_legacy_now();
+        const PartTree &T = legacy ? part_tree_legacy : part_tree;
+        const int NB = int(T.bins.size());
+        struct BinRun
+        {
+            DeterministicRNG rng;
+            std::vector<NetInfo *> nets, failed;
+            int64_t work = 0;
+            double wall = 0;
+            // shared-state decrements this bin deferred (wires outside its region; see unbind_pip_internal)
+            std::vector<int> oob_wires;
+            std::vector<std::pair<GroupId, int>> oob_values;
+            bool oob_applied = false;
+        };
+        std::vector<BinRun> runs(NB);
+        for (auto &r : runs)
+            r.rng.rngseed(ctx->rng64());
+        part_ctr.ran = true;
+        part_ctr.queued = int(route_queue.size());
         for (auto n : route_queue) {
             auto &nd = nets.at(n);
             auto ni = nets_by_udata.at(n);
-            int bin = N;
-            // Quadrants
-            if (nd.bb.x0 < le_x && nd.bb.x1 < le_x && nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = 0;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x && nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = 1;
-            else if (nd.bb.x0 < le_x && nd.bb.x1 < le_x && nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = 2;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x && nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = 3;
-            // Vertical split
-            else if (nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = Nq + 0;
-            else if (nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = Nq + 1;
-            // Horizontal split
-            else if (nd.bb.x0 < le_x && nd.bb.x1 < le_x)
-                bin = Nq + Nv + 0;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x)
-                bin = Nq + Nv + 1;
-            tcs.at(bin).route_nets.push_back(ni);
+            part_clipped.at(n) = 0;
+            int bin;
+            if (legacy) {
+                bin = part_assign(T, nd.bb, true);
+            } else {
+                const bool wide = part_wide.at(n) != PART_WHY_NONE || cfg.partition_box == Router2Cfg::PART_BOX_ROUTING;
+                BoundingBox key;
+                bool to_root = ni->driver.cell == nullptr || nd.bb_useless || is_dedi_const_net(ni);
+                if (wide) {
+                    key = nd.bb;
+                } else {
+                    key = nd.pin_bb;
+                    key.x0 = std::max(key.x0 - cfg.partition_margin, 0);
+                    key.y0 = std::max(key.y0 - cfg.partition_margin, 0);
+                    key.x1 = std::min(key.x1 + cfg.partition_margin, ctx->getGridDimX());
+                    key.y1 = std::min(key.y1 + cfg.partition_margin, ctx->getGridDimY());
+                }
+                to_root |= !part_box_valid(key);
+                BoundingBox occ;
+                if (!to_root && part_occupied_box(n, occ)) {
+                    key.x0 = std::min(key.x0, occ.x0);
+                    key.y0 = std::min(key.y0, occ.y0);
+                    key.x1 = std::max(key.x1, occ.x1);
+                    key.y1 = std::max(key.y1, occ.y1);
+                }
+                bin = to_root ? T.root_bin : part_assign(T, key, false);
+                // Containment is the whole safety argument: anything whose key does not fit its bin's region
+                // (e.g. a wire with a notional location outside the grid) routes in the serial bin instead.
+                if (bin != T.root_bin && !part_box_inside(key, T.bins[bin].reg)) {
+                    bin = T.root_bin;
+                    ++part_ctr.uncontained;
+                }
+                if (bin != T.root_bin && !wide) {
+                    const bool cut = !part_box_inside(nd.bb, T.bins[bin].reg);
+                    part_clipped.at(n) = cut ? 2 : 1;
+                    ++part_ctr.clipped;
+                    part_ctr.cut += cut;
+                }
+                if (wide && cfg.partition_box == Router2Cfg::PART_BOX_PINS)
+                    ++part_ctr.wide_queued;
+            }
+            runs[bin].nets.push_back(ni);
+            if (bin == T.root_bin)
+                ++part_ctr.root;
+            else
+                ++part_ctr.by_kind[T.bins[bin].kind];
+            // Work estimate for scheduling only (no effect on results): arcs times box size.
+            runs[bin].work += int64_t(ni->users.entries() + 1) * (nd.hpwl + 8);
         }
         if (ctx->verbose)
-            log_info("%d/%d nets not multi-threadable\n", int(tcs.at(N).route_nets.size()), int(route_queue.size()));
+            log_info("%d/%d nets not multi-threadable\n", int(runs[T.root_bin].nets.size()), int(route_queue.size()));
+
+        // ---- the thread bins: a DAG run by a pool of workers, largest ready bin first ----
+        int nworkers = std::max(1, std::min(cfg.partition_threads, NB - 1));
 #ifdef NPNR_DISABLE_THREADS
-        // Singlethreaded routing - quadrants
-        for (int i = 0; i < Nq; i++) {
-            router_thread(tcs.at(i), /*is_mt=*/false);
-        }
-        // Vertical splits
-        for (int i = Nq; i < Nq + Nv; i++) {
-            router_thread(tcs.at(i), /*is_mt=*/false);
-        }
-        // Horizontal splits
-        for (int i = Nq + Nv; i < Nq + Nv + Nh; i++) {
-            router_thread(tcs.at(i), /*is_mt=*/false);
-        }
+        nworkers = 1;
+        const bool bin_is_mt = false; // as the historical single-threaded build
 #else
-        // Multithreaded part of routing - quadrants
-        std::vector<boost::thread> threads;
-        for (int i = 0; i < Nq; i++) {
-            threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
-        }
-        for (auto &t : threads)
-            t.join();
-        threads.clear();
-        apply_oob_unbinds(tcs, 0, Nq);
-        // Vertical splits
-        for (int i = Nq; i < Nq + Nv; i++) {
-            threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
-        }
-        for (auto &t : threads)
-            t.join();
-        threads.clear();
-        apply_oob_unbinds(tcs, Nq, Nq + Nv);
-        // Horizontal splits
-        for (int i = Nq + Nv; i < Nq + Nv + Nh; i++) {
-            threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
-        }
-        for (auto &t : threads)
-            t.join();
-        threads.clear();
-        apply_oob_unbinds(tcs, Nq + Nv, Nq + Nv + Nh);
+        const bool bin_is_mt = true;
 #endif
-        // Singlethreaded part of routing - nets that cross partitions
-        // or don't fit within bounding box
-        for (auto st_net : tcs.at(N).route_nets)
-            route_net(tcs.at(N), st_net, false);
-        // Failed nets
-        for (int i = 0; i < N; i++)
-            for (auto fail : tcs.at(i).failed_nets)
-                route_net(tcs.at(N), fail, false);
+        while (int(part_workers.size()) < nworkers)
+            part_workers.emplace_back(new ThreadContext());
+        part_ctr.workers = nworkers;
+        std::vector<int> ndeps(NB);
+        for (int b = 0; b < NB; b++)
+            ndeps[b] = T.bins[b].ndeps;
+        // Scheduling priority (affects only the order in which ready bins start, never the result): the bin's
+        // estimated work plus the heaviest chain of bins that wait for it ("bottom level"), so the DAG's critical
+        // path starts first.  Waiters always come later in canonical order, so one backward pass suffices.
+        std::vector<int64_t> prio(NB, 0);
+        for (int b = NB - 1; b >= 0; b--) {
+            if (b == T.root_bin)
+                continue;
+            int64_t down = 0;
+            for (int w : T.bins[b].waiters) {
+                NPNR_ASSERT(w > b);
+                if (w != T.root_bin)
+                    down = std::max(down, prio[w]);
+            }
+            prio[b] = runs[b].work + down;
+        }
+        auto ready_less = [&](int a, int b) { return prio[a] != prio[b] ? prio[a] < prio[b] : a > b; };
+        std::vector<int> ready; // heap, highest priority on top
+        for (int b = 0; b < NB; b++)
+            if (b != T.root_bin && ndeps[b] == 0)
+                ready.push_back(b);
+        std::make_heap(ready.begin(), ready.end(), ready_less);
+        int remaining = NB - 1;
+        std::mutex mtx;
+        std::condition_variable cv;
+        auto run_bin = [&](ThreadContext &t, int b) {
+            auto t0 = std::chrono::steady_clock::now();
+            set_thread_box(t, T.bins[b].reg);
+            t.rng = runs[b].rng;
+            for (auto n : runs[b].nets)
+                if (!route_net(t, n, bin_is_mt))
+                    runs[b].failed.push_back(n);
+            runs[b].rng = t.rng;
+            std::swap(runs[b].oob_wires, t.oob_unbind_wires);
+            std::swap(runs[b].oob_values, t.oob_unbind_values);
+            t.oob_unbind_wires.clear();
+            t.oob_unbind_values.clear();
+            runs[b].wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+        // Deferred decrements (see unbind_pip_internal) are applied in canonical bin order at a point that does not
+        // depend on scheduling.  Legacy: when a bin becomes ready, every finished predecessor's list is applied
+        // first.  The legacy DAG has full stage barriers, so this is exactly "after each phase's join" as in the
+        // historical code, with no other bin running.  Other configurations bin nets so that nothing is ever
+        // deferred (checked below); whatever is deferred anyway is applied after the whole DAG, before the serial
+        // bin.
+        std::vector<std::vector<int>> preds(NB);
+        for (int b = 0; b < NB; b++)
+            for (int w : T.bins[b].waiters)
+                preds[w].push_back(b);
+        for (auto &pv : preds)
+            std::sort(pv.begin(), pv.end());
+        auto apply_oob = [&](int b) {
+            auto &r = runs[b];
+            if (r.oob_applied)
+                return;
+            r.oob_applied = true;
+            for (int w : r.oob_wires)
+                --flat_wires.at(w).curr_cong;
+            for (auto &rv : r.oob_values)
+                unbind_resource_value(resource_data(rv.first), rv.second);
+            part_ctr.oob_deferred += int(r.oob_wires.size() + r.oob_values.size());
+        };
+        auto worker = [&](ThreadContext &t) {
+            std::unique_lock<std::mutex> lk(mtx);
+            while (true) {
+                cv.wait(lk, [&] { return !ready.empty() || remaining == 0; });
+                if (ready.empty())
+                    return; // remaining == 0
+                std::pop_heap(ready.begin(), ready.end(), ready_less);
+                int b = ready.back();
+                ready.pop_back();
+                lk.unlock();
+                run_bin(t, b);
+                lk.lock();
+                for (int w : T.bins[b].waiters)
+                    if (--ndeps[w] == 0 && w != T.root_bin) {
+                        if (legacy)
+                            for (int p : preds[w])
+                                apply_oob(p);
+                        ready.push_back(w);
+                        std::push_heap(ready.begin(), ready.end(), ready_less);
+                    }
+                --remaining;
+                cv.notify_all();
+            }
+        };
+        auto mt_t0 = std::chrono::steady_clock::now();
+        if (nworkers == 1) {
+            worker(*part_workers[0]);
+        } else {
+            std::vector<std::thread> threads;
+            for (int i = 0; i < nworkers; i++)
+                threads.emplace_back([&, i]() { worker(*part_workers[i]); });
+            for (auto &th : threads)
+                th.join();
+        }
+        NPNR_ASSERT(remaining == 0);
+        {
+            int before = part_ctr.oob_deferred;
+            for (int b = 0; b < NB; b++)
+                if (b != T.root_bin)
+                    apply_oob(b);
+            if (!legacy && part_ctr.oob_deferred > before)
+                log_warning("router2 partition: %d shared-state updates were deferred outside a bin's region; the "
+                            "binning should prevent this\n",
+                            part_ctr.oob_deferred - before);
+        }
+        part_ctr.mt_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - mt_t0).count();
+        for (int b = 0; b < NB; b++)
+            if (b != T.root_bin) {
+                part_ctr.mt_busy += runs[b].wall;
+                part_ctr.bin_wall_max = std::max(part_ctr.bin_wall_max, runs[b].wall);
+            }
+
+        // ---- singlethreaded part of routing: nets that cross partitions or don't fit within a region ----
+        ThreadContext st;
+        st.rng = runs[T.root_bin].rng;
+        set_thread_box(st, BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()));
+        auto ph_t0 = std::chrono::steady_clock::now();
+        for (auto st_net : runs[T.root_bin].nets)
+            route_net(st, st_net, false);
+        part_ctr.root_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - ph_t0).count();
+        // Failed nets, in canonical bin order, then promoted (S1)
+        ph_t0 = std::chrono::steady_clock::now();
+        for (int b = 0; b < NB; b++)
+            for (auto fail : runs[b].failed) {
+                ++part_ctr.mt_failed;
+                route_net(st, fail, false);
+                part_promote(fail->udata, PART_WHY_MTFAIL);
+            }
+        part_ctr.retry_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - ph_t0).count();
+    }
+
+    // After update_congestion(): S1 promotions from overuse and box growth, S3 end-game, and the counter line.
+    void part_after_congestion(int iter)
+    {
+        const bool ran_legacy = part_legacy_now(); // the scheme this iteration ran under, before S3 below
+        if (!part_legacy_now()) {
+            for (int n : failed_nets) {
+                auto &nd = nets.at(n);
+                if (part_wide.at(n) == PART_WHY_NONE && nd.fail_count > 0)
+                    ++part_ctr.s1_fc[std::min(nd.fail_count, 3) - 1];
+                if (cfg.partition_promote_after > 0 && nd.fail_count >= cfg.partition_promote_after)
+                    part_promote(n, PART_WHY_OVERUSE);
+            }
+            for (size_t n = 0; n < nets.size(); n++)
+                if (nets.at(n).bb_expansions > 0)
+                    part_promote(int(n), PART_WHY_BBEXP);
+        }
+        // S2: a detour promotion only helps if the net is routed again; requeue it, but never on an iteration that
+        // is otherwise legal (that would re-route after bind_and_check_all()).  Bounded: a promoted net is never
+        // pin-binned again, so it can be requeued for a detour at most once.
+        if (cfg.partition_detour_requeue && (overused_wires > 0 || overused_resources > 0))
+            for (int n : part_detour_new)
+                part_ctr.requeued += failed_nets.insert(n).second;
+        part_detour_new.clear();
+        if (!part_legacy_now() && cfg.partition_patience > 0) {
+            if (overused_wires < part_best_overused) {
+                part_best_overused = overused_wires;
+                part_stall = 0;
+            } else if (++part_stall >= cfg.partition_patience) {
+                part_endgame = true;
+                log_info("    router2 partition: overuse has not improved for %d iterations (best %d overused "
+                         "wires); end-game: historical partitioning from iteration %d on\n",
+                         part_stall, part_best_overused, iter + 1);
+            }
+        }
+        if (!part_legacy_now() && cfg.partition_end_iter > 0 && iter + 1 >= cfg.partition_end_iter) {
+            part_endgame = true;
+            log_info("    router2 partition: partitionEndIter=%d reached; end-game: historical partitioning from "
+                     "iteration %d on\n",
+                     cfg.partition_end_iter, iter + 1);
+        }
+        auto &c = part_ctr;
+        // The counter line: for the partitioned schemes, or with --verbose
+        if (c.ran && (!ran_legacy || part_endgame || ctx->verbose)) {
+            int wide_total = 0;
+            for (auto w : part_wide)
+                wide_total += (w != PART_WHY_NONE);
+            log_info("    partition: iter=%d %s queued=%d leaf=%d yhalf=%d xhalf=%d node=%d root=%d clipped=%d "
+                     "wide_queued=%d mtfail=%d uncontained=%d | promoted total=%d new: overuse=%d "
+                     "mtfail=%d bbexp=%d detour=%d | s1 K=%d overused-unpromoted fc1=%d fc2=%d fc3+=%d (would "
+                     "promote K1=%d K2=%d K3=%d) | oob deferred=%d | mt %.2fs (busy %.2fs, %.2fx "
+                     "on %d, max bin %.2fs) root %.2fs retry %.2fs | cut=%d requeued=%d\n",
+                     iter, ran_legacy ? "legacy" : "on", c.queued, c.by_kind[0], c.by_kind[1], c.by_kind[2],
+                     c.by_kind[3], c.root, c.clipped, c.wide_queued, c.mt_failed, c.uncontained, wide_total,
+                     c.promoted[PART_WHY_OVERUSE], c.promoted[PART_WHY_MTFAIL], c.promoted[PART_WHY_BBEXP],
+                     c.promoted[PART_WHY_DETOUR], cfg.partition_promote_after, c.s1_fc[0], c.s1_fc[1], c.s1_fc[2],
+                     c.s1_fc[0] + c.s1_fc[1] + c.s1_fc[2], c.s1_fc[1] + c.s1_fc[2], c.s1_fc[2],
+                     c.oob_deferred, c.mt_wall, c.mt_busy,
+                     c.mt_wall > 0 ? c.mt_busy / c.mt_wall : 0.0, c.workers, c.bin_wall_max, c.root_wall,
+                     c.retry_wall, c.cut, c.requeued);
+        }
+        c = PartCounters();
+    }
+
+    // S2, from update_route_delays(): a net routed clipped to a thread region whose arc delay is far above the
+    // estimate goes back to its routing box.
+    void part_check_detour(int net, store_index<PortRef> usr_idx, delay_t arc_delay)
+    {
+        if (cfg.partition_detour <= 0 || part_clipped.at(net) != 2 || part_wide.at(net) != PART_WHY_NONE)
+            return;
+        auto &nd = nets.at(net);
+        auto &ad = nd.arcs.at(usr_idx.idx());
+        if (ad.empty() || nd.src_wire == WireId())
+            return;
+        delay_t est = ctx->estimateDelay(nd.src_wire, ad.front().sink_wire);
+        if (float(arc_delay) >
+            cfg.partition_detour * float(est) + float(ctx->getDelayFromNS(cfg.partition_detour_min_ns))) {
+            part_promote(net, PART_WHY_DETOUR);
+            part_detour_new.push_back(net);
+        }
     }
 
     delay_t get_route_delay(int net, store_index<PortRef> usr_idx, int phys_idx)
@@ -1916,6 +2442,7 @@ struct Router2
                 for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
                     arc_delay = std::max(arc_delay, get_route_delay(net, usr.index, j));
                 tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
+                part_check_detour(net, usr.index, arc_delay);
             }
         }
     }
@@ -2119,7 +2646,7 @@ struct Router2
         // search cannot expand at all and only arcs whose two ends already meet
         // can route.  Open it to the whole device, as the single-threaded main
         // loop does for its own context.
-        st.bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        set_thread_box(st, BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()));
         log_info("    released %d arch-bound wires for the duration of the pass\n", unbind_arch_routing());
 
         int stagnant = 0;
@@ -2445,6 +2972,7 @@ struct Router2
             update_route_delays();
             route_queue.clear();
             update_congestion();
+            part_after_congestion(iter);
 
             if (!cfg.heatmap.empty()) {
                 {
@@ -2629,6 +3157,30 @@ Router2Cfg::Router2Cfg(Context *ctx)
     // giving up.  Redistribution can need a round that goes sideways before it
     // finds the one that helps.
     smooth_stagnant = ctx->setting<int>("router2/smoothStagnant", 0);
+    {
+        std::string pb = "routing";
+        if (ctx->settings.count(ctx->id("router2/partitionBox")))
+            pb = ctx->settings.at(ctx->id("router2/partitionBox")).as_string();
+        if (pb == "routing")
+            partition_box = PART_BOX_ROUTING;
+        else if (pb == "pins")
+            partition_box = PART_BOX_PINS;
+        else
+            log_error("router2/partitionBox: '%s' is not routing or pins\n", pb.c_str());
+        partition_levels = ctx->setting<int>("router2/partitionLevels", 1);
+        if (partition_levels < 0 || partition_levels > 6)
+            log_error("router2/partitionLevels: %d is not in 0..6\n", partition_levels);
+        partition_margin = ctx->setting<int>("router2/partitionMargin", 3);
+        partition_promote_after = ctx->setting<int>("router2/partitionPromoteAfter", 2);
+        partition_detour = ctx->setting<float>("router2/partitionDetour", 1.5f);
+        partition_detour_min_ns = ctx->setting<float>("router2/partitionDetourMinNs", 0.5f);
+        partition_detour_requeue = ctx->setting<bool>("router2/partitionDetourRequeue", true);
+        partition_patience = ctx->setting<int>("router2/partitionPatience", 3);
+        partition_end_iter = ctx->setting<int>("router2/partitionEndIter", 0);
+        int hw = int(std::thread::hardware_concurrency());
+        partition_threads = ctx->settings.count(ctx->id("threads")) ? ctx->setting<int>("threads") : std::max(1, hw);
+        partition_threads = std::max(1, std::min(partition_threads, 256));
+    }
     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
     if (ctx->settings.count(ctx->id("router2/heatmap")))
         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();
